@@ -48,7 +48,7 @@ final class MainViewController: UIViewController, WKScriptMessageHandlerWithRepl
         """
         config.userContentController.addUserScript(
             WKUserScript(source: shim, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        config.userContentController.add(self, contentWorld: .page, name: "api")
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "api")
         config.userContentController.add(ActionHandler(owner: self), contentWorld: .page, name: "action")
 
         webView = WKWebView(frame: view.bounds, configuration: config)
