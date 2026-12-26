@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>签到中心</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>签到中心</h1>
+    <p id="subtitle">SigninHub iOS</p>
+  </div>
+  <button id="btn-all" class="primary">一键签到</button>
+</header>
+
+<main>
+  <section id="tab-home" class="tab active">
+    <div id="summary" class="summary"></div>
+    <div id="cards"></div>
+  </section>
+
+  <section id="tab-logs" class="tab">
+    <h2>签到记录</h2>
+    <div id="logs"></div>
+  </section>
+
+  <section id="tab-stats" class="tab">
+    <h2>统计</h2>
+    <div id="stats"></div>
+    <h3>近 26 周</h3>
+    <div id="heat"></div>
+  </section>
+
+  <section id="tab-config" class="tab">
+    <h2>配置</h2>
+    <div class="panel">
+      <label>每日提醒 <input type="checkbox" id="set-reminder"></label>
+      <label>提醒时间 <input type="time" id="set-reminder-time"></label>
+      <label>后台自动签到尝试 <input type="checkbox" id="set-auto"></label>
+      <button id="btn-save-settings" class="primary">保存设置</button>
+      <button id="btn-test-notify">测试通知</button>
+      <p class="hint">iOS 不能保证准点后台运行。建议在「快捷指令」里建自动化：每天固定时间打开本 App，打开后会自动补签当天未签的平台。</p>
+    </div>
+    <div id="config-list"></div>
+    <div class="panel danger">
+      <button id="btn-reset">清空全部凭据与记录</button>
+    </div>
+    <p class="hint">基于开源项目 SigninHub（Ayanguser）移植，CC BY-NC-SA 4.0，非商业个人使用。凭据只存在本机钥匙串。</p>
+  </section>
+</main>
+
+<nav>
+  <button data-tab="home" class="active">首页</button>
+  <button data-tab="logs">记录</button>
+  <button data-tab="stats">统计</button>
+  <button data-tab="config">配置</button>
+</nav>
+
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>
