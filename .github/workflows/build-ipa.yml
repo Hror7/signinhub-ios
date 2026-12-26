@@ -62,15 +62,14 @@ jobs:
             -target SigninHubiOS \
             -configuration Release \
             -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
+                    CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build
 
       - name: Package unsigned IPA
         run: |
-          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          APP=$(find build -maxdepth 3 -name "*.app" | head -1)
           echo "App: $APP"
           test -n "$APP"
           rm -rf Payload SigninHub.ipa
