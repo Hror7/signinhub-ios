@@ -59,7 +59,7 @@ jobs:
         run: |
           xcodebuild \
             -project SigninHubiOS.xcodeproj \
-            -scheme SigninHubiOS \
+            -target SigninHubiOS \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
