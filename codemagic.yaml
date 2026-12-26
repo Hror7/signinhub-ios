@@ -1,0 +1,32 @@
+workflows:
+  ios-ipa:
+    name: Build IPA (unsigned, TrollStore)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build Release (no code signing)
+        script: |
+          xcodebuild \
+            -project SigninHubiOS.xcodeproj \
+            -target SigninHubiOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package unsigned IPA
+        script: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "App: $APP"
+          test -n "$APP"
+          rm -rf Payload SigninHub.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry SigninHub.ipa Payload
+          ls -lh SigninHub.ipa
+    artifacts:
+      - SigninHub.ipa

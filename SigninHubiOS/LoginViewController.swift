@@ -5,6 +5,7 @@ import CryptoKit
 /// Web login: user signs in on the provider site, then taps 保存凭据.
 /// We snapshot cookies for the provider domains into the account fields
 /// (cookie header string + individual well-known token cookies).
+@MainActor
 final class LoginViewController: UIViewController, WKNavigationDelegate {
     private let provider: ProviderDef
     private let url: URL

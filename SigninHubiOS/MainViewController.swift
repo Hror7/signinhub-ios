@@ -1,6 +1,7 @@
 import UIKit
 import WebKit
 
+@MainActor
 final class MainViewController: UIViewController, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
     private var webView: WKWebView!
 
