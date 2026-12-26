@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- TrollStore fake-signing preserves these. Keep minimal: no private
+	     entitlements are required for this app. -->
+	<key>application-identifier</key>
+	<string>com.kai.signinhub.ios</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>com.kai.signinhub.ios</string>
+	</array>
+</dict>
+</plist>
