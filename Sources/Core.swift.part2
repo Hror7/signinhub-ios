@@ -1,0 +1,702 @@
+        SHKV.setBool(PREF, "enabled", c.enabled)
+        SHKV.setString(PREF, "kind", c.kind)
+        SHKV.setString(PREF, "url", c.url)
+        // 解不开且用户没重填 → 保留原密文,绝不写空串覆盖(N6,BUGS-v2.1);
+        // 加密失败时也不写 —— 宁可这次不落盘,也不能把 webhook secret 明文写进存储(M3)。
+        if !(c.secretLost && c.secret.isEmpty) {
+            if c.secret.isEmpty {
+                SHKV.setString(PREF, "secret", "")
+            } else if let enc = SecretBox.encryptOrNull(c.secret) {
+                SHKV.setString(PREF, "secret", enc)
+            }
+        }
+    }
+
+    /// 归一化渠道名(兼容网页/后端旧写法)。
+    static func normalize(_ k: String) -> String {
+        switch k.lowercased().trimmingCharacters(in: .whitespaces) {
+        case "wecom", "weixin", "qyapi", "企业微信": return "wecom"
+        case "dingtalk", "ding", "钉钉": return "dingtalk"
+        case "feishu", "lark", "飞书": return "feishu"
+        case "pushplus", "push_plus", "pushplus.plus": return "pushplus"
+        case "serverchan", "server_chan", "sct", "server酱": return "serverchan"
+        case "bark", "ios": return "bark"
+        case "wxpusher", "wx_pusher", "wxp": return "wxpusher"
+        default: return "generic"
+        }
+    }
+
+    private static func host(_ url: String) -> String {
+        URL(string: url)?.host?.lowercased() ?? ""
+    }
+
+    /// 按 webhook 域名推断渠道:用户粘什么地址都能对。
+    private static func detect(_ url: String, _ fallback: String) -> String {
+        let h = host(url)
+        if h.contains("qyapi.weixin.qq.com") { return "wecom" }
+        if h.contains("oapi.dingtalk.com") { return "dingtalk" }
+        if h.contains("open.feishu.cn") || h.contains("open.larksuite.com") { return "feishu" }
+        if h.contains("pushplus.plus") || h.contains("pushplus.one") { return "pushplus" }
+        if h.contains("ftqq.com") { return "serverchan" }
+        if h.contains("day.app") || h.contains("bark") { return "bark" }
+        if h.contains("wxpusher") { return "wxpusher" }
+        return normalize(fallback)
+    }
+
+    // ── 地址清洗 / 加签 ──
+
+    /// 钉钉加签:HmacSHA256(secret, "ts\nsecret") → Base64 → urlEncode。
+    private static func dingSignedUrl(_ url: String, _ secret: String) -> String {
+        if secret.trimmingCharacters(in: .whitespaces).isEmpty { return url }
+        let ts = String(Int64(Date().timeIntervalSince1970 * 1000))
+        let stringToSign = "\(ts)\n\(secret)"
+        let mac = HMAC<SHA256>.authenticationCode(
+            for: Data(stringToSign.utf8),
+            using: SymmetricKey(data: Data(secret.utf8)))
+        let sign = Data(mac).base64EncodedString()
+        let enc = urlEncode(sign)
+        return url.contains("?") ? "\(url)&timestamp=\(ts)&sign=\(enc)" : "\(url)?timestamp=\(ts)&sign=\(enc)"
+    }
+
+    /// URLEncoder.encode(s, "UTF-8") 等价的表单编码:保留字母数字与 -._,空格变 +。
+    private static func urlEncode(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._")
+        let encoded = s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+        return encoded.replacingOccurrences(of: "%20", with: "+")
+    }
+
+    /// PushPlus 的 token 既可能在路径 /send/<token> 也可能在 ?token=。
+    private static func pushplusToken(_ url: String) -> String {
+        guard let u = URL(string: url) else { return "" }
+        let segs = u.path.split(separator: "/").filter { !$0.isEmpty }.map(String.init)
+        if segs.count >= 2 && (segs[0] == "send" || segs[0] == "batchSend") { return segs[1] }
+        guard let re = try? NSRegularExpression(pattern: "token=([^&]+)") else { return "" }
+        let ns = url as NSString
+        if let m = re.firstMatch(in: url, range: NSRange(location: 0, length: ns.length)),
+           m.numberOfRanges > 1 {
+            return ns.substring(with: m.range(at: 1))
+        }
+        return ""
+    }
+
+    /// 取地址路径最后一段当 key。
+    /// Bark 的 device key(https://api.day.app/<key>)与 WxPusher 的 appToken
+    /// (…/api/send/message/<appToken>)段数不固定,不能用 pushplusToken 那套规则。
+    private static func lastPathToken(_ url: String) -> String {
+        let s = url.trimmingCharacters(in: .whitespaces)
+        if s.isEmpty { return "" }
+        if !s.contains("://") { return s }
+        guard let u = URL(string: s) else { return s }
+        let segs = u.path.split(separator: "/").filter { !$0.isEmpty }
+        if segs.isEmpty { return s }
+        return segs.last.map { $0.removingPercentEncoding ?? String($0) } ?? s
+    }
+
+    /// 从 Server酱 的填法里抠出 SendKey。
+    /// 历史坑:直接把用户填的整串当 URL POST 过去,placeholder 带尖括号时服务端回
+    /// `HTTP 400 {"message":"[AUTH]错误的Key","code":40001}`。
+    /// 统一清洗:去掉尖括号、引号、空白、.send 后缀,只留 key 本身,
+    /// 再拼成标准地址 https://sctapi.ftqq.com/<key>.send。
+    private static func serverChanKey(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespaces)
+        if s.isEmpty { return "" }
+        s = s.replacingOccurrences(of: "<", with: "")
+            .replacingOccurrences(of: ">", with: "")
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "'", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        if s.contains("://") || s.contains("/") {
+            s = lastPathToken(s)
+        }
+        if s.hasSuffix(".send") { s = String(s.dropLast(".send".count)) }
+        if s.hasSuffix("/") { s = String(s.dropLast(1)) }
+        s = s.replacingOccurrences(of: "<", with: "")
+            .replacingOccurrences(of: ">", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        return s
+    }
+
+    // ── 推送 ──
+
+    /// 推送一条。title 为空时各渠道按自己的默认标题处理。
+    /// timeoutUrl:超时提醒等场景允许临时替换目标地址(Kotlin 同名参数,默认不用)。
+    static func push(_ cfg: Cfg, _ title: String, _ body: String,
+                     timeoutUrl: String = "") async -> (kind: String, ok: Bool, detail: String) {
+        let target = timeoutUrl.isEmpty ? cfg.url : timeoutUrl
+        if target.trimmingCharacters(in: .whitespaces).isEmpty {
+            return (cfg.kind, false, "webhook 地址为空")
+        }
+        let kind = detect(target, cfg.kind)
+        // 时间口径与 Kotlin 一致:Asia/Shanghai,"yyyy-MM-dd HH:mm:ss"。
+        let now = LocalEnv.nowStr()
+        let url: String
+        let reqBody: String
+        let isForm: Bool
+        switch kind {
+        case "wecom", "dingtalk":
+            let text = "\(title)\n\(body)\n\n\(now)"
+            url = kind == "dingtalk" ? dingSignedUrl(target, cfg.secret) : target
+            reqBody = JObject()
+                .put("msgtype", "text")
+                .putObj("text") { $0.put("content", text) }
+                .toString()
+            isForm = false
+        case "feishu":
+            let text = "\(title)\n\(body)\n\n\(now)"
+            url = target
+            reqBody = JObject()
+                .put("msg_type", "text")
+                .putObj("content") { $0.put("text", text) }
+                .toString()
+            isForm = false
+        case "pushplus":
+            let html = "<b>\(esc(title))</b><br>"
+                + bodyLines(body).map { esc($0) }.joined(separator: "<br>")
+                + "<br><br><span style=\"color:#999\">\(now)</span>"
+            let o = JObject()
+                .put("token", pushplusToken(target))
+                .put("title", title)
+                .put("content", html)
+                .put("template", "html")
+            // 走官方网关,不依赖用户填的完整路径
+            url = "https://www.pushplus.plus/send"
+            reqBody = o.toString()
+            isForm = false
+        case "serverchan":
+            let md = "**\(title)**\n\n\(body)\n\n\(now)"
+            let key = serverChanKey(target)
+            if key.isEmpty {
+                return (kind, false,
+                    "SendKey 为空：请填 SCT 开头的那串，或 https://sctapi.ftqq.com/<SendKey>.send")
+            }
+            url = "https://sctapi.ftqq.com/\(key).send"
+            reqBody = "title=" + urlEncode(title) + "&desp=" + urlEncode(md)
+            isForm = true
+        case "bark":
+            let key = lastPathToken(target)
+            let t = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "签到中心" : title
+            let o = JObject()
+                .put("device_key", key)
+                .put("title", t)
+                .put("body", body)
+                .put("group", "SigninHub")
+            url = "https://api.day.app/push"
+            reqBody = o.toString()
+            isForm = false
+        case "wxpusher":
+            let appToken = lastPathToken(target)
+            let uids = cfg.secret.split(separator: ",")
+                .map { String($0).trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let html = "<b>\(esc(title))</b><br>"
+                + bodyLines(body).map { esc($0) }.joined(separator: "<br>")
+            let o = JObject()
+                .put("appToken", appToken)
+                .put("content", html)
+                .put("summary", String(title.prefix(20)))
+                .put("contentType", 2)
+                .put("uids", uids)
+            url = "https://wxpusher.zjiecode.com/api/send/message"
+            reqBody = o.toString()
+            isForm = false
+        default:
+            let text = "\(title)\n\(body)\n\n\(now)"
+            url = target
+            reqBody = JObject()
+                .put("title", title)
+                .put("text", text)
+                .put("content", text)
+                .put("ts", now)
+                .toString()
+            isForm = false
+        }
+        let contentType = isForm ? "application/x-www-form-urlencoded" : "application/json"
+        let r = await SHHTTP.request("POST", url,
+            headers: ["Content-Type": contentType],
+            body: reqBody.data(using: .utf8),
+            timeout: 20)   // Kotlin: connect 10 / read 15 / call 20
+        if r.status == 0 {
+            return (kind, false, "推送异常：\(r.errorText)")
+        }
+        let text = r.text
+        let ok = (200...299).contains(r.status) && checkBody(kind, text)
+        return (kind, ok,
+            ok ? "已推送（HTTP \(r.status)）" : String("HTTP \(r.status) \(text)".prefix(200)))
+    }
+
+    /// Kotlin lineSequence() + filter(notBlank) 的等价拆行。
+    private static func bodyLines(_ body: String) -> [String] {
+        body.components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private static func esc(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    /// 各家成功判定:有的 HTTP 200 但 body 里 code != 0。
+    private static func checkBody(_ kind: String, _ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return true }
+        guard let o = JSONKit.parseObj(t) else { return true }
+        switch kind {
+        case "wecom", "dingtalk":
+            return JSONKit.int(o["errcode"], 0) == 0
+        case "feishu":
+            return JSONKit.int(o["code"], 0) == 0 || JSONKit.int(o["StatusCode"], 0) == 0
+        case "pushplus":
+            return JSONKit.int(o["code"], 200) == 200
+        case "serverchan":
+            return JSONKit.int(o["code"], 0) == 0
+        case "bark":
+            return JSONKit.int(o["code"], 200) == 200
+        case "wxpusher":
+            let top = JSONKit.int(o["code"], 1000) == 1000
+            var inner = true
+            if let arr = JSONKit.arr(o["data"]) {
+                for d in arr {
+                    guard let dobj = d as? JSONDict else { continue }
+                    if JSONKit.int(dobj["code"], 1000) != 1000 { inner = false; break }
+                }
+            }
+            return top && inner
+        default:
+            return true
+        }
+    }
+
+    /// 给签到完成时用的默认文案。
+    static func summaryTitle(_ okCount: Int, _ total: Int) -> String {
+        if okCount == total && total > 0 { return "自动签到完成" }
+        if okCount > 0 { return "自动签到部分成功 \(okCount)/\(total)" }
+        return "自动签到失败"
+    }
+}
+
+// MARK: - Core/SHHTTP.swift
+
+// MARK: - HTTP 客户端(对应 Kotlin 侧的 OkHttp)
+//
+// 设计要点:
+//  - 全部 async/await,超时默认 60s(LocalApi TASK_TIMEOUT_SEC 同量级);
+//  - 默认跟随重定向(华为静默重登、WorkBuddy OAuth 都依赖);
+//  - 响应头键名统一小写(OkHttp 也是小写取值);
+//  - 不做全局 CookieJar:各平台的 Cookie 都是显式拼进 Cookie 头的
+//    (Kotlin 侧同样如此,显式可控、避免串号);
+//  - error 语义:HTTP 层失败(SHResp.status==0)由调用方判,
+//    message 里带 "网络" / "超时" 字样,与 Kotlin 的失败文案口径一致,
+//    供 CheckinRunner 判断是否值得重试。
+
+struct SHResp {
+    var status: Int          // 0 = 传输层失败(URLSession error)
+    var headers: [String: String]
+    var body: Data
+    var errorText: String = ""
+
+    var text: String {
+        String(data: body, encoding: .utf8) ?? String(decoding: body, as: UTF8.self)
+    }
+
+    func json() -> JSONDict? { JSONKit.parseObj(body) }
+    func jsonAny() -> Any? { JSONKit.parseObj(body).map { $0 as Any } ?? JSONKit.parseAny(text) }
+    func header(_ name: String) -> String { headers[name.lowercased()] ?? "" }
+    var isOK: Bool { status >= 200 && status < 300 }
+    /// 网络类失败(供 CheckinRunner 的"值得重试"判断)
+    var isNetworkError: Bool {
+        status == 0 && (errorText.contains("网络") || errorText.contains("超时") || !errorText.isEmpty)
+    }
+}
+
+enum SHHTTP {
+    /// 共享 session:跟随重定向、不持久化 Cookie(Cookie 由各平台显式管理)。
+    static let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 120
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
+    static func request(_ method: String,
+                        _ url: String,
+                        headers: [String: String] = [:],
+                        body: Data? = nil,
+                        timeout: TimeInterval = 60) async -> SHResp {
+        guard let u = URL(string: url) else {
+            return SHResp(status: 0, headers: [:], body: Data(), errorText: "网络错误:非法 URL")
+        }
+        var req = URLRequest(url: u, timeoutInterval: timeout)
+        req.httpMethod = method.uppercased()
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if body != nil && req.value(forHTTPHeaderField: "Content-Type") == nil {
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        }
+        req.httpBody = body
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let http = resp as? HTTPURLResponse
+            var hs: [String: String] = [:]
+            for (k, v) in (http?.allHeaderFields ?? [:]) {
+                if let ks = k as? String, let vs = v as? String { hs[ks.lowercased()] = vs }
+            }
+            // 多值头(如多个 Set-Cookie)合并,分号接续由调用方自行处理
+            if let h = http, h.statusCode > 0 { hs["_http_status"] = String(h.statusCode) }
+            return SHResp(status: http?.statusCode ?? 200,
+                          headers: hs,
+                          body: data)
+        } catch let e as NSError {
+            let msg: String
+            if e.code == NSURLErrorTimedOut { msg = "网络超时(\(Int(timeout)) 秒无响应)" }
+            else if e.code == NSURLErrorCannotConnectToHost || e.code == NSURLErrorNotConnectedToInternet
+                        || e.code == NSURLErrorNetworkConnectionLost || e.code == NSURLErrorDNSLookupFailed {
+                msg = "网络连接失败:\(e.localizedDescription)"
+            } else {
+                msg = "网络错误:\(e.localizedDescription)"
+            }
+            return SHResp(status: 0, headers: [:], body: Data(), errorText: msg)
+        } catch {
+            return SHResp(status: 0, headers: [:], body: Data(), errorText: "网络错误:\(error.localizedDescription)")
+        }
+    }
+
+    // ── 便捷方法 ──
+
+    static func get(_ url: String, headers: [String: String] = [:], timeout: TimeInterval = 60) async -> SHResp {
+        await request("GET", url, headers: headers, timeout: timeout)
+    }
+
+    /// POST JSON(body 直接给字符串,与 Kotlin `.toRequestBody(JSON)` 对齐)
+    static func postJSON(_ url: String,
+                         _ json: String,
+                         headers: [String: String] = [:],
+                         timeout: TimeInterval = 60) async -> SHResp {
+        await request("POST", url, headers: headers, body: json.data(using: .utf8), timeout: timeout)
+    }
+
+    /// POST 表单
+    static func postForm(_ url: String,
+                         _ form: String,
+                         headers: [String: String] = [:],
+                         timeout: TimeInterval = 60) async -> SHResp {
+        var hs = headers
+        if hs["content-type"] == nil { hs["Content-Type"] = "application/x-www-form-urlencoded" }
+        return await request("POST", url, headers: hs, body: form.data(using: .utf8), timeout: timeout)
+    }
+
+    static func post(_ url: String, body: Data? = nil, headers: [String: String] = [:], timeout: TimeInterval = 60) async -> SHResp {
+        await request("POST", url, headers: headers, body: body, timeout: timeout)
+    }
+}
+
+// MARK: - Core/SecretBox.swift
+
+// MARK: - SecretBox(对应 Kotlin SecretBox.kt,凭据本地加密)
+//
+// 差异说明:Android 用 Keystore + AES/GCM;iOS 用 Keychain 存 256 位密钥 +
+// CryptoKit AES.GCM。密文格式自定义为 "enc:v1:" + base64(nonce(12) + ct + tag(16)),
+// 只在本 App 内闭环(不要求与 Android 数据互通)。
+//
+// 语义与 Kotlin 严格对齐:
+//  - 明文(无前缀)原样返回 —— 兼容"老版本存的明文";
+//  - 解密失败返回 DECRYPT_FAILED 哨兵,绝不把乱码当 token 发出去;
+//  - 加密失败返回 nil(调用方保留旧密文),连续失败 3 次判定不健康。
+
+enum SecretBox {
+    /// 解密失败哨兵。SettingsStore 据此置 credsLost。
+    static let DECRYPT_FAILED = "\u{0}__SIGNHUB_DECRYPT_FAILED__"
+    private static let PREFIX = "enc:v1:"
+    private static let service = "com.signhub.app.secretbox"
+    private static let account = "signhub-master-key"
+
+    private static let lock = NSLock()
+    private static var _cachedKey: SymmetricKey?
+    private static var _failures = 0
+
+    // ── 对外 API ──
+
+    static func encrypt(_ plain: String) -> String {
+        encryptOrNull(plain) ?? plain
+    }
+
+    static func encryptOrNull(_ plain: String) -> String? {
+        if plain.isEmpty { return plain }
+        if plain.hasPrefix(PREFIX) { return plain } // 幂等:已是密文不再套娃
+        guard let key = key() else { markFail(); return nil }
+        do {
+            let sealed = try AES.GCM.seal(Data(plain.utf8), using: key)
+            var raw = Data(sealed.nonce.rawValue)
+            raw.append(sealed.ciphertext)
+            raw.append(sealed.tag)
+            lock.lock(); _failures = 0; lock.unlock()
+            return PREFIX + raw.base64EncodedString()
+        } catch {
+            markFail()
+            return nil
+        }
+    }
+
+    static func decrypt(_ stored: String) -> String {
+        guard stored.hasPrefix(PREFIX) else { return stored } // 明文原样返回
+        let b64 = String(stored.dropFirst(PREFIX.count))
+        guard let raw = Data(base64Encoded: b64), raw.count > 12 + 16,
+              let key = key() else { return DECRYPT_FAILED }
+        let nonce = raw.prefix(12)
+        let ct = raw.dropFirst(12).dropLast(16)
+        let tag = raw.suffix(16)
+        do {
+            let sealed = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: Data(nonce)),
+                                               ciphertext: Data(ct),
+                                               tag: Data(tag))
+            let plain = try AES.GCM.open(sealed, using: key)
+            lock.lock(); _failures = 0; lock.unlock()
+            return String(data: plain, encoding: .utf8) ?? DECRYPT_FAILED
+        } catch {
+            markFail()
+            return DECRYPT_FAILED
+        }
+    }
+
+    /// 解密,失败映射空串(哨兵值不能被当成凭据 —— 多账号存储用)。
+    static func decryptOrEmpty(_ stored: String) -> String {
+        let out = decrypt(stored)
+        return out == DECRYPT_FAILED ? "" : out
+    }
+
+    /// 带保护地加密:明文为空但原始密文还在(= 上次解密失败)时原样写回,
+    /// 否则"解不开 → 映射成空 → 保存 → 覆盖"会把凭据彻底抹掉(N1,BUGS-v2.1)。
+    static func encryptKeep(_ plain: String, _ raw: String) -> String {
+        if plain.isEmpty && !raw.isEmpty { return raw }
+        return encrypt(plain)
+    }
+
+    /// 本机凭据加密是否健康(前端"本机凭据未加密"黄条的数据源)
+    static func healthy() -> Bool { key() != nil && failures() < 3 }
+
+    static func failures() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return _failures
+    }
+
+    /// 用户手动确认后复位失败计数(/api/crypto_reset)
+    static func reset() {
+        lock.lock(); _failures = 0; lock.unlock()
+    }
+
+    // ── 内部 ──
+
+    private static func markFail() {
+        lock.lock(); _failures += 1; lock.unlock()
+    }
+
+    /// 从 Keychain 取主密钥;没有就生成一把并写回。取不到(极罕见)返回 nil。
+    private static func key() -> SymmetricKey? {
+        lock.lock()
+        if let k = _cachedKey { lock.unlock(); return k }
+        lock.unlock()
+
+        // 1) 读
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+        ]
+        var item: CFTypeRef?
+        let st = SecItemCopyMatching(query as CFDictionary, &item)
+        if st == errSecSuccess, let data = item as? Data, data.count == 32 {
+            let k = SymmetricKey(data: data)
+            lock.lock(); _cachedKey = k; lock.unlock()
+            return k
+        }
+        // 2) 没有 -> 生成 32 字节随机密钥并写回
+        let raw = (0..<32).map { _ in UInt8.random(in: 0...255) }
+        let newData = Data(raw)
+        query.removeValue(forKey: kSecReturnData as String)
+        query[kSecValueData as String] = newData
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        let st2 = SecItemAdd(query as CFDictionary, nil)
+        if st2 == errSecSuccess {
+            let k = SymmetricKey(data: newData)
+            lock.lock(); _cachedKey = k; lock.unlock()
+            return k
+        }
+        if st2 == errSecDuplicateItem {
+            // 并发写入撞车 -> 再读一次
+            var q2 = query
+            q2[kSecReturnData as String] = true
+            var it2: CFTypeRef?
+            if SecItemCopyMatching(q2 as CFDictionary, &it2) == errSecSuccess,
+               let d2 = it2 as? Data {
+                let k = SymmetricKey(data: d2)
+                lock.lock(); _cachedKey = k; lock.unlock()
+                return k
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Core/Settings.swift
+
+// MARK: - AppSettings(对齐 Settings.kt 的 data class + SettingsStore)
+//
+// Android 用 DataStore;iOS 用 UserDefaults(SHKV),凭据字段经 SecretBox 加密落盘。
+// 语义严格对齐:
+//  - 读:凭据过 decrypt,解密失败映射空串并置 credsLost;
+//  - 写:凭据加密落盘,加密失败跳过该 key(保留旧密文);
+//        credsLost 时空值视为"读不出来"而不是"用户清空",跳过不覆盖。
+
+struct AppSettings {
+    var serverUrl: String = ""
+    var token: String = ""
+    var reminderEnabled: Bool = false
+    var reminderTime: String = "08:30"
+
+    var localMode: Bool = false
+    var wbToken: String = ""
+    var wbRefreshToken: String = ""
+    var wbUid: String = ""
+    var wbEnterpriseId: String = ""
+    var wbDomain: String = ""
+    var wbGlobal: Bool = false
+    var traeToken: String = ""
+    var traeDeviceId: String = ""
+    var traeGlobal: Bool = false
+    /// X-Cloudide-Session:约 14 天有效,用来把过期的 Cloud-IDE-Token 换新(~8h)
+    var traeSession: String = ""
+
+    var qoderRegion: String = "cn"
+    var qoderToken: String = ""
+    /// drt- 开头,有效期一年;token 过期时用它自动续期
+    var qoderRefresh: String = ""
+    var qoderUid: String = ""
+    var qoderMachineId: String = ""
+
+    var mmToken: String = ""
+    var mmUserId: String = ""
+    var mmDeviceId: String = ""
+
+    /// 华为码道 devcloud 域整串 Cookie
+    var hwCookie: String = ""
+    /// 华为 auth 域(auth.huaweicloud.com)Cookie —— 静默重登的钥匙
+    var hwAuthCookie: String = ""
+    var hwPortalCookie: String = ""
+
+    /// 豆包 Cookie(V2.75 起搁置)
+    var dbCookie: String = ""
+    var dbScene: String = ""
+
+    /// 智谱清言整串 Cookie(关键:chatglm_token / chatglm_refresh_token)
+    var zpCookie: String = ""
+    var zpDeviceId: String = ""
+
+    /// 百度智能云 / 百度搭子 DuMate Cookie(关键:BDUSS + bce-user-info)
+    var qfCookie: String = ""
+
+    /// 凭据解密失败(密钥被清/换机还原/密文损坏)。保存时必须拒绝空值覆盖。
+    var credsLost: Bool = false
+
+    init() {}
+}
+
+enum SettingsStore {
+    private static let P = "signhub_settings"
+
+    // key 常量(与 Android DataStore 键名一致,便于理解对照)
+    private static let KEYS: [String: (cred: Bool, def: Any)] = [:] // 占位,实际直接写下方法
+
+    private static func raw(_ k: String) -> String { SHKV.getString(P, k, "") }
+    private static func rawBool(_ k: String, _ def: Bool) -> Bool { SHKV.getBool(P, k, def) }
+
+    /// 读设置。凭据全部过 decrypt;DECRYPT_FAILED -> 空串 + credsLost。
+    static func load() -> AppSettings {
+        var lost = false
+        func d(_ k: String) -> String {
+            let out = SecretBox.decrypt(raw(k))
+            if out == SecretBox.DECRYPT_FAILED { lost = true; return "" }
+            return out
+        }
+        return AppSettings(
+            serverUrl: raw("server_url"),
+            token: d("token"),
+            reminderEnabled: rawBool("reminder_enabled", false),
+            reminderTime: raw("reminder_time").isEmpty ? "08:30" : raw("reminder_time"),
+            localMode: rawBool("local_mode", false),
+            wbToken: d("wb_token"),
+            wbRefreshToken: d("wb_refresh_token"),
+            wbUid: raw("wb_uid"),
+            wbEnterpriseId: raw("wb_ent"),
+            wbDomain: raw("wb_domain"),
+            wbGlobal: rawBool("wb_global", false),
+            traeToken: d("trae_token"),
+            traeDeviceId: raw("trae_device"),
+            traeGlobal: rawBool("trae_global", false),
+            traeSession: d("trae_session"),
+            qoderRegion: raw("qoder_region").isEmpty ? "cn" : raw("qoder_region"),
+            qoderToken: d("qoder_token"),
+            qoderRefresh: d("qoder_refresh"),
+            qoderUid: raw("qoder_uid"),
+            qoderMachineId: raw("qoder_machine"),
+            mmToken: d("mm_token"),
+            mmUserId: raw("mm_uid"),
+            mmDeviceId: raw("mm_device"),
+            hwCookie: d("hw_cookie"),
+            hwAuthCookie: d("hw_auth_cookie"),
+            hwPortalCookie: d("hw_portal_cookie"),
+            dbCookie: d("db_cookie"),
+            dbScene: raw("db_scene"),
+            zpCookie: d("zp_cookie"),
+            zpDeviceId: raw("zp_device"),
+            qfCookie: d("qf_cookie"),
+            credsLost: lost
+        )
+    }
+
+    /// 保存设置。凭据加密落盘;credsLost 时空值不覆盖(保留旧密文);加密失败也跳过。
+    static func save(_ s: AppSettings) {
+        SHKV.setString(P, "server_url", s.serverUrl)
+        SHKV.setBool(P, "reminder_enabled", s.reminderEnabled)
+        SHKV.setString(P, "reminder_time", s.reminderTime)
+        SHKV.setBool(P, "local_mode", s.localMode)
+        SHKV.setString(P, "wb_uid", s.wbUid)
+        SHKV.setString(P, "wb_ent", s.wbEnterpriseId)
+        SHKV.setString(P, "wb_domain", s.wbDomain)
+        SHKV.setBool(P, "wb_global", s.wbGlobal)
+        SHKV.setString(P, "trae_device", s.traeDeviceId)
+        SHKV.setBool(P, "trae_global", s.traeGlobal)
+        SHKV.setString(P, "qoder_region", s.qoderRegion)
+        SHKV.setString(P, "qoder_uid", s.qoderUid)
+        SHKV.setString(P, "qoder_machine", s.qoderMachineId)
+        SHKV.setString(P, "mm_uid", s.mmUserId)
+        SHKV.setString(P, "mm_device", s.mmDeviceId)
+        SHKV.setString(P, "db_scene", s.dbScene)
+        SHKV.setString(P, "zp_device", s.zpDeviceId)
+
+        func putCred(_ k: String, _ v: String) {
+            if v.isEmpty && s.credsLost { return }   // 读不出来 ≠ 用户清空
+            if v.isEmpty { SHKV.setString(P, k, ""); return }
+            if let enc = SecretBox.encryptOrNull(v) { SHKV.setString(P, k, enc) }
+            // enc == nil:加密失败,保留旧密文,由 UI 提示重启 App
+        }
+        putCred("token", s.token)
+        putCred("wb_token", s.wbToken)
+        putCred("wb_refresh_token", s.wbRefreshToken)
+        putCred("trae_token", s.traeToken)
+        putCred("trae_session", s.traeSession)
+        putCred("qoder_token", s.qoderToken)
+        putCred("qoder_refresh", s.qoderRefresh)
+        putCred("mm_token", s.mmToken)
+        putCred("hw_cookie", s.hwCookie)
+        putCred("hw_auth_cookie", s.hwAuthCookie)
+        putCred("hw_portal_cookie", s.hwPortalCookie)
+        putCred("db_cookie", s.dbCookie)
+        putCred("zp_cookie", s.zpCookie)
+        putCred("qf_cookie", s.qfCookie)
+    }
+}
