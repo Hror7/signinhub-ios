@@ -1,0 +1,2164 @@
+import Foundation
+import UserNotifications
+import BackgroundTasks
+import CryptoKit
+import Security
+
+// MARK: - Core/AutoCheckin.swift
+
+// MARK: - CheckinRunner(对齐 CheckinRunner.kt)
+//
+// 自动签到的执行体,与「谁触发」解耦(前台定时器 / BGAppRefreshTask / 手动)。
+// 返回值语义:true = 本次有网络类失败,建议稍后重试。
+//
+// 豆包(V2.75 起搁置)整块不跑,与 Kotlin DoubaoWebCheckin.ENABLED=false 一致。
+
+enum CheckinRunner {
+    static let CHANNEL_ID = "signhub_auto"
+    static let NOTIFY_ID = "2001"
+
+    /// 跑一遍全部账号(主账号 + 多账号列表,去重,当天已签跳过,闸门互斥)。
+    static func run(attempt: Int = 0, onProgress: @escaping (String) -> Void = { _ in }) async -> Bool {
+        let s = SettingsStore.load()
+        let day = LocalEnv.today()
+        let store = HistoryStore()
+
+        var results: [CheckinResult] = []
+        var keys: [String] = []
+
+        // ── WorkBuddy 主账号 ──
+        if !s.wbToken.isEmpty {
+            let wbKey = s.wbUid.isEmpty ? HistoryStore.DEFAULT_ACCOUNT : s.wbUid
+            if let wbDone = store.doneResult(day, "workbuddy", wbKey) {
+                results.append(wbDone); keys.append(wbKey)
+            } else {
+                onProgress("WorkBuddy 签到中…")
+                results.append(await CheckinGate.run("workbuddy", wbKey) {
+                    await WbAuth.runCheckin(s)
+                })
+                keys.append(wbKey)
+            }
+        }
+        // ── WorkBuddy 多账号(排除主账号,否则同一个人签两次)──
+        let wbAccs = WbAccountStore.all().filter { !$0.accessToken.isEmpty && !isSameAsMainAccount($0, s) }
+        for acc in wbAccs {
+            if let done = store.doneResult(day, "workbuddy", acc.id) {
+                results.append(done); keys.append(acc.id); continue
+            }
+            onProgress("WorkBuddy 签到中…（\(acc.displayName)）")
+            // Kotlin 版用 try/catch 是因为协程会抛;Swift 版各 run 内部已把异常收敛成 fail 结果。
+            let r = await CheckinGate.run("workbuddy", acc.id) {
+                var a = await WbApi.checkin(acc)
+                let status = a.lastStatus.isEmpty ? "fail" : a.lastStatus
+                a.lastStatus = status
+                WbAccountStore.update(a)
+                return CheckinResult(provider: "workbuddy", status: status,
+                                     message: "\(a.displayName)：\(a.lastMessage)",
+                                     totalPoints: a.totalPoints, streakDays: a.streakDays)
+            }
+            results.append(r); keys.append(acc.id)
+        }
+
+        // ── Trae:多账号必须串行 + 错峰(12~25 秒),claim 接口按时间窗口排队 ──
+        let traeAccs = multiTrae(s)
+        for (ti, acc) in traeAccs.enumerated() {
+            if let done = store.doneResult(day, "traesolo", acc.id) {
+                results.append(done); keys.append(acc.id); continue
+            }
+            if ti > 0 {
+                let gap = UInt64(12_000_000_000 + UInt64.random(in: 0..<13_000_000_000))
+                try? await Task.sleep(nanoseconds: gap)
+            }
+            onProgress("Trae Solo 签到中…（\(acc.displayName)）")
+            var renewed: String?
+            var renewedDev: String?
+            let tr = await CheckinGate.run("traesolo", acc.id) {
+                await LocalCheckin.trae(acc.token, acc.deviceId, acc.global, acc.session,
+                                        onRenewed: { renewed = $0 },
+                                        onRenewedDevice: { renewedDev = $0 })
+            }
+            // 换到的新 token/设备号必须合成一次写(两次写会互相覆盖回旧值)
+            if renewed != nil || renewedDev != nil {
+                if acc.id == HistoryStore.DEFAULT_ACCOUNT {
+                    var cur = SettingsStore.load()
+                    if let t = renewed { cur.traeToken = t }
+                    if let d = renewedDev { cur.traeDeviceId = d }
+                    SettingsStore.save(cur)
+                } else {
+                    var a = acc
+                    if let t = renewed { a.token = t }
+                    if let d = renewedDev { a.deviceId = d }
+                    TraeAccountStore.update(a)
+                }
+            }
+            results.append(tr); keys.append(acc.id)
+            if acc.id != HistoryStore.DEFAULT_ACCOUNT {
+                var a = acc
+                a.lastStatus = tr.status; a.lastMessage = tr.message
+                a.lastCheckAt = Int64(Date().timeIntervalSince1970 * 1000)
+                a.totalPoints = tr.totalPoints; a.streakDays = tr.streakDays
+                a.usedPoints = tr.usedPoints
+                TraeAccountStore.update(a)
+            }
+        }
+
+        // ── Qoder:纯 HTTP,token 或 refreshToken 任一即可;续期凭据回写 ──
+        for acc in multiQoder(s) {
+            if let done = store.doneResult(day, "qoder", acc.id) {
+                results.append(done); keys.append(acc.id); continue
+            }
+            onProgress("Qoder CN 签到中…（\(acc.displayName)）")
+            var qdTok: String?
+            var qdRef: String?
+            let r = await CheckinGate.run("qoder", acc.id) {
+                await LocalCheckin.qoder(acc.region.isEmpty ? "cn" : acc.region, acc.token,
+                                         acc.uid, acc.machineId, "", acc.refresh,
+                                         onRenewed: { t, rf in qdTok = t; qdRef = rf })
+            }
+            if qdTok != nil || qdRef != nil {
+                if acc.id == HistoryStore.DEFAULT_ACCOUNT {
+                    var cur = SettingsStore.load()
+                    if let t = qdTok { cur.qoderToken = t }
+                    if let rf = qdRef { cur.qoderRefresh = rf }
+                    SettingsStore.save(cur)
+                } else {
+                    var a = acc
+                    if let t = qdTok { a.token = t }
+                    if let rf = qdRef { a.refresh = rf }
+                    QoderAccountStore.update(a)
+                }
+            }
+            results.append(r); keys.append(acc.id)
+            if acc.id != HistoryStore.DEFAULT_ACCOUNT {
+                var a = acc
+                a.lastStatus = r.status; a.lastMessage = r.message
+                a.lastCheckAt = Int64(Date().timeIntervalSince1970 * 1000)
+                a.totalPoints = r.totalPoints; a.streakDays = r.streakDays
+                a.usedPoints = r.usedPoints
+                QoderAccountStore.update(a)
+            }
+        }
+
+        // ── MiniMax ──
+        for acc in multiMm(s) {
+            if let done = store.doneResult(day, "minimax", acc.id) {
+                results.append(done); keys.append(acc.id); continue
+            }
+            onProgress("MiniMax Code 签到中…（\(acc.displayName)）")
+            let r = await CheckinGate.run("minimax", acc.id) {
+                await LocalCheckin.minimax(acc.token, acc.userId, acc.deviceId, "")
+            }
+            results.append(r); keys.append(acc.id)
+            if acc.id != HistoryStore.DEFAULT_ACCOUNT {
+                var a = acc
+                a.lastStatus = r.status; a.lastMessage = r.message
+                a.lastCheckAt = Int64(Date().timeIntervalSince1970 * 1000)
+                a.totalPoints = r.totalPoints; a.streakDays = r.streakDays
+                a.usedPoints = r.usedPoints
+                MmAccountStore.update(a)
+            }
+        }
+
+        // ── 华为码道:多账号,身份键优先 agencyID;静默重登凭据立刻落盘 ──
+        typealias HwOne = (key: String, cookie: String, acc: HwAccount?)
+        var hwOnes: [HwOne] = []
+        var hwSeen = Set<String>()
+        if !s.hwCookie.isEmpty {
+            hwOnes.append((HistoryStore.DEFAULT_ACCOUNT, s.hwCookie, nil))
+            hwSeen.insert(HwAccount.identityOf(s.hwCookie))
+        }
+        for a in HwAccountStore.all() where !a.cookie.isEmpty {
+            if hwSeen.insert(HwAccount.identityOf(a.cookie)).inserted {
+                hwOnes.append((AccountIds.stable(HwAccount.identityOf(a.cookie)), a.cookie, a))
+            }
+        }
+        for one in hwOnes where HwVerified.usable(one.cookie) {
+            if let done = store.doneResult(day, "huawei", one.key) {
+                results.append(done); keys.append(one.key); continue
+            }
+            onProgress("华为码道签到中…")
+            var renewed: HwRenew.Renewed?
+            let r = await CheckinGate.run("huawei", one.key) {
+                let auth = one.key == HistoryStore.DEFAULT_ACCOUNT ? s.hwAuthCookie : (one.acc?.authCookie ?? "")
+                return await HwCheckin.run(one.cookie, s.hwPortalCookie, auth) { fresh in
+                    renewed = fresh
+                }
+            }
+            if let fresh = renewed {
+                if one.key == HistoryStore.DEFAULT_ACCOUNT {
+                    var cur = SettingsStore.load()
+                    cur.hwCookie = fresh.cookie
+                    cur.hwAuthCookie = fresh.authCookie
+                    if !fresh.portalCookie.isEmpty { cur.hwPortalCookie = fresh.portalCookie }
+                    SettingsStore.save(cur)
+                } else if let a = one.acc {
+                    var n = a
+                    n.cookie = fresh.cookie
+                    if !fresh.authCookie.isEmpty { n.authCookie = fresh.authCookie }
+                    HwAccountStore.update(n)
+                }
+            }
+            results.append(r); keys.append(one.key)
+            if let a = one.acc {
+                var n = a
+                n.lastStatus = r.status; n.lastMessage = r.message
+                n.lastCheckAt = Int64(Date().timeIntervalSince1970 * 1000)
+                n.totalPoints = r.totalPoints; n.streakDays = r.streakDays
+                n.usedPoints = r.usedPoints
+                HwAccountStore.update(n)
+            }
+        }
+
+        // ── 智谱清言:游客态不发(判据 hasSession)──
+        if !s.zpCookie.isEmpty && ZhipuCheckin.hasSession(s.zpCookie) {
+            if let done = store.doneResult(day, "zhipu", HistoryStore.DEFAULT_ACCOUNT) {
+                results.append(done); keys.append(HistoryStore.DEFAULT_ACCOUNT)
+            } else {
+                onProgress("智谱清言签到中…")
+                var zpNewRt: String?
+                let r = await CheckinGate.run("zhipu", HistoryStore.DEFAULT_ACCOUNT) {
+                    await ZhipuCheckin.run(s.zpCookie, s.zpDeviceId) { rt in zpNewRt = rt }
+                }
+                if let rt = zpNewRt {
+                    var cur = SettingsStore.load()
+                    cur.zpCookie = ZhipuCheckin.withRefreshToken(cur.zpCookie, rt)
+                    SettingsStore.save(cur)
+                }
+                results.append(r); keys.append(HistoryStore.DEFAULT_ACCOUNT)
+            }
+        }
+
+        // ── 百度千帆 / DuMate:判据 BDUSS + bce-user-info 同时存在 ──
+        if !s.qfCookie.isEmpty && DumateCheckin.hasSession(s.qfCookie) {
+            if let done = store.doneResult(day, "qianfan", HistoryStore.DEFAULT_ACCOUNT) {
+                results.append(done); keys.append(HistoryStore.DEFAULT_ACCOUNT)
+            } else {
+                onProgress("百度千帆签到中…")
+                let r = await CheckinGate.run("qianfan", HistoryStore.DEFAULT_ACCOUNT) {
+                    await DumateCheckin.run(s.qfCookie)
+                }
+                results.append(r); keys.append(HistoryStore.DEFAULT_ACCOUNT)
+            }
+        }
+
+        if results.isEmpty {
+            let msg = "还没填凭据，打开 App 在配置里填一下"
+            notify("自动签到未执行", msg)
+            AutoCheckinScheduler.recordRun("自动签到未执行", msg)
+            return false
+        }
+
+        for (i, r) in results.enumerated() {
+            store.upsert(day, r, accountKey: i < keys.count ? keys[i] : HistoryStore.DEFAULT_ACCOUNT)
+        }
+
+        let okCount = results.filter { $0.isOk }.count
+        let allOk = okCount == results.count
+        let lines = results.map { r -> String in
+            let mark = r.status == "success" ? "✅" : (r.status == "already" ? "🟡" : "❌")
+            return "\(mark) \(label(r.provider))：\(r.message)"
+        }
+        let title = allOk ? "自动签到完成" : (okCount > 0 ? "自动签到部分成功 \(okCount)/\(results.count)" : "自动签到失败")
+        var bodyAll = lines.joined(separator: "\n")
+        if let extra = await expiringLine() { bodyAll += "\n\n" + extra }
+        notify(title, bodyAll)
+        await pushWebhook(title, bodyAll)
+
+        let anyNetworkError = results.contains {
+            $0.status == "fail" && ($0.message.contains("网络") || $0.message.contains("超时"))
+        }
+        if anyNetworkError && attempt < 2 {
+            AutoCheckinScheduler.recordRun(title + "（网络异常，将重试第 \(attempt + 1) 次）", bodyAll)
+            return true
+        }
+        AutoCheckinScheduler.recordRun(title, bodyAll)
+        return false
+    }
+
+    static func label(_ key: String) -> String {
+        switch key {
+        case "workbuddy": return "WorkBuddy"
+        case "traesolo": return "Trae Solo"
+        case "qoder": return "Qoder CN"
+        case "minimax": return "MiniMax Code"
+        case "huawei": return "华为码道"
+        case "doubao": return "豆包"
+        case "zhipu": return "智谱清言"
+        case "qianfan": return "百度千帆"
+        default: return key
+        }
+    }
+
+    /// 列表里这条是不是设置里的主账号(uid 相同 / accessToken 相同;区域不同必不同)。
+    private static func isSameAsMainAccount(_ acc: WbAccount, _ s: AppSettings) -> Bool {
+        if s.wbToken.isEmpty { return false }
+        let mainVariant = s.wbGlobal ? "ai" : "cn"
+        if acc.variant != mainVariant { return false }
+        if !s.wbUid.isEmpty && !acc.uid.isEmpty && s.wbUid == acc.uid { return true }
+        return acc.accessToken == s.wbToken
+    }
+
+    // ── 主账号 + 多账号列表(去重),主账号恒排第一 ──
+    private static func multiTrae(_ s: AppSettings) -> [TraeAccount] {
+        var out: [TraeAccount] = []
+        if !s.traeToken.isEmpty || !s.traeSession.isEmpty {
+            out.append(TraeAccount(
+                id: HistoryStore.DEFAULT_ACCOUNT,
+                token: s.traeToken, session: s.traeSession,
+                deviceId: s.traeDeviceId, global: s.traeGlobal,
+                uid: s.traeToken.count >= 10 ? LocalCheckin.jwtUid(s.traeToken) : ""))
+        }
+        for acc in TraeAccountStore.all()
+        where (!acc.token.isEmpty || !acc.session.isEmpty) && !out.contains(where: { sameTrae($0, acc) }) {
+            out.append(acc)
+        }
+        return out
+    }
+
+    private static func multiQoder(_ s: AppSettings) -> [QoderAccount] {
+        var out: [QoderAccount] = []
+        if !s.qoderToken.isEmpty || !s.qoderRefresh.isEmpty {
+            out.append(QoderAccount(
+                id: HistoryStore.DEFAULT_ACCOUNT,
+                token: s.qoderToken, refresh: s.qoderRefresh,
+                uid: s.qoderUid, machineId: s.qoderMachineId,
+                region: s.qoderRegion.isEmpty ? "cn" : s.qoderRegion))
+        }
+        for acc in QoderAccountStore.all()
+        where (!acc.token.isEmpty || !acc.refresh.isEmpty) && !out.contains(where: { sameQoder($0, acc) }) {
+            out.append(acc)
+        }
+        return out
+    }
+
+    private static func multiMm(_ s: AppSettings) -> [MmAccount] {
+        var out: [MmAccount] = []
+        if !s.mmToken.isEmpty {
+            out.append(MmAccount(id: HistoryStore.DEFAULT_ACCOUNT,
+                                 token: s.mmToken, userId: s.mmUserId, deviceId: s.mmDeviceId))
+        }
+        for acc in MmAccountStore.all()
+        where !acc.token.isEmpty && !out.contains(where: { sameMm($0, acc) }) {
+            out.append(acc)
+        }
+        return out
+    }
+
+    private static func sameTrae(_ a: TraeAccount, _ b: TraeAccount) -> Bool {
+        (!a.uid.isEmpty && a.uid == b.uid) ||
+        (!a.session.isEmpty && a.session == b.session) ||
+        (!a.token.isEmpty && a.token == b.token)
+    }
+    private static func sameQoder(_ a: QoderAccount, _ b: QoderAccount) -> Bool {
+        (!a.refresh.isEmpty && a.refresh == b.refresh) ||
+        (!a.token.isEmpty && a.token == b.token) ||
+        (!a.uid.isEmpty && a.uid == b.uid)
+    }
+    private static func sameMm(_ a: MmAccount, _ b: MmAccount) -> Bool {
+        (!a.token.isEmpty && a.token == b.token) ||
+        (!a.userId.isEmpty && a.userId == b.userId)
+    }
+
+    /// 「将过期积分」一行文案;查不到返回 nil(绝不写 0 误导)。
+    private static func expiringLine() async -> String? {
+        guard let acc = WbAccountStore.all().first(where: { !$0.accessToken.isEmpty }) else { return nil }
+        let card = await WbAssets.card(acc, useCache: false)
+        guard let ex = JSONKit.obj(card["expiring"]) else { return nil }
+        let d7 = JSONKit.dbl(ex["d7"])
+        if d7 > 0, let next = JSONKit.obj(ex["next"]) {
+            return "⏳ 7 天内将过期 \(LocalEnv.fmt(d7)) 积分（最近 \(JSONKit.str(next["date"])) 到期 \(LocalEnv.fmt(JSONKit.dbl(next["amount"])))）"
+        }
+        let d30 = JSONKit.dbl(ex["d30"])
+        if d30 > 0 { return "⏳ 30 天内将过期 \(LocalEnv.fmt(d30)) 积分" }
+        return nil
+    }
+
+    /// 推送到用户配置的 webhook(未启用则什么都不做)。
+    private static func pushWebhook(_ title: String, _ body: String) async {
+        let cfg = Notify.load()
+        if !cfg.enabled || cfg.url.isEmpty { return }
+        let r = await Notify.push(cfg, title, body)
+        // 记一条推送日志,网页「通知」面板可查(上限 50 条,新在前)
+        let raw = SHKV.getString("signhub_notify_log", "log", "[]")
+        var arr: [Any] = JSONKit.parseAny(raw) as? [Any] ?? []
+        let entry = JObject()
+            .put("kind", r.kind).put("title", title).put("ok", r.ok)
+            .put("detail", String(r.detail.prefix(200)))
+            .put("created_at", LocalEnv.nowStr())
+            .asDict
+        arr = [entry] + Array(arr.prefix(49))
+        SHKV.setString("signhub_notify_log", "log", JSONKit.stringify(arr))
+    }
+
+    /// 本地通知(对齐 Android NotificationManager)。
+    static func notify(_ title: String, _ body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: "signhub-auto-\(Int(Date().timeIntervalSince1970))",
+                                        content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+}
+
+// MARK: - AutoCheckinScheduler(对齐 AutoCheckinScheduler.kt,iOS 版语义)
+//
+// Android 用 AlarmManager 精确闹钟 + 前台服务;iOS 的等价物是:
+//   1. 前台:30 秒粒度的 Timer,到点直接跑(最准);
+//   2. 后台:BGAppRefreshTask(best effort,系统可能推迟)+ 每日重复的本地通知
+//      到点提醒「打开 App 完成签到」—— 这是 iOS 平台的硬性限制,如实告知用户。
+//
+// nextPick 持久化在 LocalConfig(与 Android 同键),跨启动不重抽。
+enum AutoCheckinScheduler {
+    private static let STORE = "auto_checkin"
+    private static var timer: Timer?
+
+    /// 排定后台自动签到(网页保存定时配置时调用)。
+    static func schedule(_ enabled: Bool, _ time: String, _ jitter: Int) {
+        let c = LocalConfigStore.load()
+        var next = c.nextPick
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        // 时刻已过或未排 → 按今天(或明天)的 time + jitter 重抽
+        if next <= nowMs {
+            var base = LocalEnv.timeToTodayCN(time)
+            if base <= Date() { base = LocalEnv.cnCalendar.date(byAdding: .day, value: 1, to: base) ?? base }
+            let jitterSec = Int64(min(max(jitter, 0), 240)) * 60
+            let drift = jitterSec > 0 ? Int64.random(in: 0...jitterSec) * 1000 : 0
+            next = Int64(base.timeIntervalSince1970 * 1000) + drift
+        }
+        var nc = c
+        nc.schedulerEnabled = enabled
+        nc.schedulerTime = time
+        nc.schedulerJitter = min(max(jitter, 0), 240)
+        nc.nextPick = next
+        LocalConfigStore.save(nc)
+        applySchedules(nc)
+    }
+
+    /// 启动 / 回前台时按已排定的时刻重排(不重新抽,对齐 Android BootReceiver)。
+    static func rescheduleFromConfig() {
+        let c = LocalConfigStore.load()
+        applySchedules(c)
+    }
+
+    private static func applySchedules(_ c: LocalConfig) {
+        timer?.invalidate()
+        timer = nil
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: ["autocheckin-remind"])
+        guard c.schedulerEnabled else { return }
+        // ① 每日到点本地提醒(重复)
+        let parts = c.schedulerTime.split(separator: ":")
+        var comps = DateComponents()
+        comps.hour = parts.count == 2 ? Int(parts[0]) ?? 8 : 8
+        comps.minute = parts.count == 2 ? Int(parts[1]) ?? 30 : 30
+        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
+        let content = UNMutableNotificationContent()
+        content.title = "签到时间到了"
+        content.body = "打开「签到中心」完成今天的自动签到"
+        content.sound = .default
+        center.add(UNNotificationRequest(identifier: "autocheckin-remind", content: content, trigger: trigger))
+        // ② 前台定时器:到点跑
+        let next = c.nextPick
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if next > nowMs {
+            let interval = Double(next - nowMs) / 1000.0
+            timer = Timer.scheduledTimer(withTimeInterval: min(max(interval, 1), 3600), repeats: false) { _ in
+                Task { await runNow() }
+            }
+        } else {
+            // 已过点而当天还没跑:立即补跑(防「杀了进程就没签」)
+            Task { await runNow() }
+        }
+        BGAutoCheckin.submit()
+    }
+
+    /// 立即跑一次(和定时走同一条路径)。
+    static func runNow() async -> Bool {
+        let retry = await CheckinRunner.run()
+        if retry {
+            // 网络异常:10 分钟后补一次,同一天只补一次(对齐 retryAt 语义)
+            var c = LocalConfigStore.load()
+            let day = LocalEnv.today()
+            let lastRetryDay = SHKV.getString(STORE, "retry_day", "")
+            if lastRetryDay != day {
+                c.retryAt = Int64(Date().timeIntervalSince1970 * 1000) + 600_000
+                SHKV.setString(STORE, "retry_day", day)
+                LocalConfigStore.save(c)
+                Task {
+                    try? await Task.sleep(nanoseconds: 600_000_000_000)
+                    _ = await CheckinRunner.run(attempt: 1)
+                }
+            }
+        }
+        return retry
+    }
+
+    /// 记录本次运行(auto_status 面板数据源)。
+    static func recordRun(_ title: String, _ body: String) {
+        SHKV.setLong(STORE, "last_at", Int64(Date().timeIntervalSince1970 * 1000))
+        SHKV.setString(STORE, "last_title", title)
+        SHKV.setString(STORE, "last_body", body)
+    }
+
+    static func lastRun() -> JSONDict? {
+        let at = SHKV.getLong(STORE, "last_at", 0)
+        guard at > 0 else { return nil }
+        return JObject()
+            .put("at", at)
+            .put("title", SHKV.getString(STORE, "last_title", ""))
+            .put("body", SHKV.getString(STORE, "last_body", ""))
+            .asDict
+    }
+
+    static func nextPickAt() -> Int64 {
+        LocalConfigStore.load().nextPick
+    }
+
+    /// 「精确闹钟」权限状态:iOS 用本地通知,恒可用。
+    static func canExact() -> Bool { true }
+}
+
+// MARK: - BGAppRefreshTask(best effort 的后台补跑)
+
+enum BGAutoCheckin {
+    static let taskID = "com.signhub.app.autocheckin"
+
+    static func register() {
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: taskID, using: nil) { task in
+            handle(task: task)
+        }
+    }
+
+    static func submit() {
+        let req = BGAppRefreshTaskRequest(identifier: taskID)
+        // 最早 15 分钟后可跑;系统决定实际时机(iOS 的后台窗口不保证准点)
+        req.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(req)
+    }
+
+    private static func handle(task: BGTask) {
+        scheduleNext(task)
+        let work = Task {
+            _ = await CheckinRunner.run()
+            task.setTaskCompleted(success: true)
+        }
+        task.expirationHandler = { work.cancel() }
+    }
+
+    private static func scheduleNext(_ task: BGTask) {
+        submit()
+    }
+}
+
+// MARK: - Core/CheckinGate.swift
+
+// MARK: - CheckinGate(对齐 CheckinGate.kt)
+//
+// 语义:同一账号(provider|accountKey)的签到同一时刻只允许一个在跑;
+// 刚成功的结果 8 秒内复用,失败结果 3 秒内不重打;等闸门 55 秒超时(必须小于
+// shim 的 75 秒前端超时)。
+//
+// Kotlin 用 Semaphore 跨线程释放;Swift 协程里用「NSLock + 200ms 分片轮询」
+// 等价实现:不阻塞协作线程、200ms 粒度与 Kotlin 的 tryAcquire(200ms) 一致。
+
+final class GateSlot {
+    private let lock = NSLock()
+    private var _busy = false
+
+    var isBusy: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _busy
+    }
+
+    /// 分片尝试取槽位,最多等 maxWaitMs;超时返回 false。
+    func acquire(maxWaitMs: Int) async -> Bool {
+        let deadline = Date().addingTimeInterval(Double(maxWaitMs) / 1000.0)
+        while true {
+            lock.lock()
+            if !_busy { _busy = true; lock.unlock(); return true }
+            lock.unlock()
+            if Date() > deadline { return false }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+
+    func release() {
+        lock.lock(); _busy = false; lock.unlock()
+    }
+}
+
+enum CheckinGate {
+    /// 刚成功的结果在这么久内复用
+    private static let RECENT_TTL_MS: Int64 = 8_000
+    /// 失败结果的短期缓存窗口(3 秒内第二次调用不重打上游)
+    private static let FAIL_TTL_MS: Int64 = 3_000
+    /// 等闸门上限;必须小于 shim 的 75000ms 前端超时
+    private static let LOCK_WAIT_MS = 55_000
+    private static let MAX_ENTRIES = 64
+
+    private struct Entry {
+        var at: Int64
+        var day: String
+        var result: CheckinResult
+    }
+
+    private static let lock = NSLock()
+    private static var gates: [String: GateSlot] = [:]
+    private static var recent: [String: Entry] = [:]
+
+    static func gateKey(_ provider: String, _ accountKey: String) -> String {
+        provider + "|" + (accountKey.isEmpty ? HistoryStore.DEFAULT_ACCOUNT : accountKey)
+    }
+
+    private static func slotOf(_ key: String) -> GateSlot {
+        lock.lock(); defer { lock.unlock() }
+        if gates.count >= MAX_ENTRIES && gates[key] == nil {
+            // 只删空闲闸门;持有中的绝不能删,否则同一账号拿到两个闸门 = 等于没有互斥
+            for (k, v) in gates where !v.isBusy { gates.removeValue(forKey: k) }
+        }
+        if let s = gates[key] { return s }
+        let s = GateSlot()
+        gates[key] = s
+        return s
+    }
+
+    private static func isOk(_ status: String) -> Bool { status == "success" || status == "already" }
+
+    private static func cached(_ key: String) -> CheckinResult? {
+        lock.lock(); defer { lock.unlock() }
+        guard let hit = recent[key] else { return nil }
+        // 跨日必须失效:23:59:55 签成功、00:00:02 再点会命中旧结果 → 新的一天被误判成已复用
+        if hit.day != LocalEnv.today() { return nil }
+        let age = Int64(Date().timeIntervalSince1970 * 1000) - hit.at
+        let ttl = isOk(hit.result.status) ? RECENT_TTL_MS : FAIL_TTL_MS
+        if age > ttl { return nil }
+        var r = hit.result
+        r.message += isOk(r.status) ? "（同一账号刚刚签过，已复用结果）" : "（同一账号刚刚失败过，3 秒内不重复请求）"
+        return r
+    }
+
+    private static func remember(_ key: String, _ res: CheckinResult) {
+        lock.lock(); defer { lock.unlock() }
+        if recent.count >= MAX_ENTRIES && recent[key] == nil {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            recent = recent.filter { nowMs - $0.value.at <= RECENT_TTL_MS }
+            if recent.count >= MAX_ENTRIES { recent.removeAll() }
+        }
+        recent[key] = Entry(at: Int64(Date().timeIntervalSince1970 * 1000),
+                            day: LocalEnv.today(), result: res)
+    }
+
+    private static func busyResult(_ provider: String) -> CheckinResult {
+        CheckinResult(provider: provider, status: "fail",
+                      message: "同一账号的上一次签到还在进行（等了 \(LOCK_WAIT_MS / 1000) 秒仍未结束）。请稍等几秒再点，或到「记录」页看上一次的结果。")
+    }
+
+    /// 在闸门内执行一次签到。
+    /// @param reuse 「测试签到」必须传 false —— 复用旧结果会骗人,也不写复用表,
+    ///              否则紧接着的真实签到会被去重成漏签。
+    static func run(_ provider: String, _ accountKey: String, reuse: Bool = true,
+                    _ block: () async -> CheckinResult) async -> CheckinResult {
+        let key = gateKey(provider, accountKey)
+        let slot = slotOf(key)
+        guard await slot.acquire(maxWaitMs: LOCK_WAIT_MS) else { return busyResult(provider) }
+        defer { slot.release() }
+        if reuse, let hit = cached(key) { return hit }
+        let res = await block()
+        if reuse { remember(key, res) }
+        return res
+    }
+}
+
+// MARK: - Core/CheckinResult.swift
+
+// MARK: - CheckinResult(对齐 LocalCheckin.kt 的 data class)
+
+/// 一次签到/测试的结果。status: success | already | fail。
+/// JSON 序列化口径见 `toDict`(对应 LocalApi.toJson,不含 authFailed —— 那是内部字段)。
+struct CheckinResult {
+    var provider: String
+    var status: String
+    var message: String
+    var points: String = ""
+    /// 账号累计积分(读不到 = -1)
+    var totalPoints: Int = -1
+    /// 上游返回的连续签到天数(读不到 = -1)
+    var streakDays: Int = -1
+    /// 账号累计已用(读不到 = -1),资产卡翻面用
+    var usedPoints: Int = -1
+    /// 这次失败是不是登录态问题。不进 JSON(与 Kotlin 一致)。
+    var authFailed: Bool = false
+
+    var isOk: Bool { status == "success" || status == "already" }
+
+    /// 无标签构造(对齐 Kotlin `CheckinResult(provider, status, message, points, total, streak, used, authFailed)`
+    /// 的位置参数 + 默认值语义,移植代码里大量使用)。
+    init(_ provider: String, _ status: String, _ message: String,
+         _ points: String = "", _ totalPoints: Int = -1, _ streakDays: Int = -1,
+         _ usedPoints: Int = -1, authFailed: Bool = false) {
+        self.provider = provider
+        self.status = status
+        self.message = message
+        self.points = points
+        self.totalPoints = totalPoints
+        self.streakDays = streakDays
+        self.usedPoints = usedPoints
+        self.authFailed = authFailed
+    }
+
+    init(provider: String, status: String, message: String, points: String = "",
+         totalPoints: Int = -1, streakDays: Int = -1, usedPoints: Int = -1, authFailed: Bool = false) {
+        self.init(provider, status, message, points, totalPoints, streakDays, usedPoints, authFailed: authFailed)
+    }
+
+    /// 对齐 LocalApi.toJson(r, day):day 必须由调用方传"这次签到实际写进库的那一天"。
+    func toDict(day: String) -> JSONDict {
+        JObject()
+            .put("provider", provider)
+            .put("status", status)
+            .put("message", message)
+            .put("points", points)
+            .put("total_points", totalPoints)
+            .put("streak_days", streakDays)
+            .put("used_points", usedPoints)
+            .put("day", day)
+            .putNull("http_status")
+            .put("time", LocalEnv.nowStr())
+            .put("elapsed", 0)
+            .put("dry_run", false)
+            .asDict
+    }
+
+    func toJson(day: String) -> String { JSONKit.stringify(toDict(day: day)) }
+}
+
+// MARK: - Core/HistoryStore.swift
+
+// MARK: - HistoryStore(对齐 HistoryStore.kt)
+//
+// Android 用 SQLite;iOS 版数据量很小(每天 ≤ 8 家 × 账号数 条,一年几千条),
+// 用「启动时全量载入内存 + 原子写回 JSON 文件」即可,查询语义与 SQL 版逐条对齐:
+//  - upsert:不允许「失败覆盖成功」(RecordMerge.keepPrev),数字字段 -1 = 这次没读到,保留旧值;
+//  - recordsOf/recordsOfDays:同 provider 多条取「最差」(fail 优先,rank 最高);
+//  - idle(只有余额、没有签到动作)不进记录页、不进统计、不算漏签;
+//  - doneResult/doneMap:只认 success/already —— fail 不算签过,重试必须能重打;
+//  - streak:逐日扫全部行判「每条都成功」,不经过 provider 折叠。
+
+enum RecordMerge {
+    static func isOk(_ s: String?) -> Bool { s == "success" || s == "already" }
+
+    /// 已有 success/already、这次不是 → 保留旧状态与旧文案
+    static func keepPrev(_ prev: String?, _ next: String?) -> Bool { isOk(prev) && !isOk(next) }
+
+    /// 数字合并:-1 = 这次没读到(绝不返 0),此时保留旧值。
+    static func total(_ prev: Int, _ next: Int) -> Int { next >= 0 ? next : prev }
+}
+
+final class HistoryStore {
+    struct Rec {
+        var id: Int64
+        var provider: String
+        var day: String
+        var status: String
+        var message: String
+        var points: String
+        var time: String      // created_at,"yyyy-MM-dd HH:mm:ss"
+        var totalPoints: Int = -1
+        var streakDays: Int = -1
+        var accountKey: String = DEFAULT_ACCOUNT
+        var usedPoints: Int = -1
+    }
+
+    static let DEFAULT_ACCOUNT = "default"
+
+    private let lock = NSLock()
+    private var recs: [Rec] = []
+    private var nextId: Int64 = 1
+    private let fileURL: URL
+
+    init() {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SigninHub", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        fileURL = dir.appendingPathComponent("history.json")
+        load()
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: fileURL),
+              let any = try? JSONSerialization.jsonObject(with: data, options: []),
+              let arr = any as? [[String: Any]] else { return }
+        var out: [Rec] = []
+        var maxId: Int64 = 0
+        for o in arr {
+            let r = Rec(
+                id: JSONKit.int64(o["id"]),
+                provider: JSONKit.str(o["provider"]),
+                day: JSONKit.str(o["day"]),
+                status: JSONKit.str(o["status"]),
+                message: JSONKit.str(o["message"]),
+                points: JSONKit.str(o["points"]),
+                time: JSONKit.str(o["created_at"]),
+                totalPoints: JSONKit.int(o["total_points"], -1),
+                streakDays: JSONKit.int(o["streak_days"], -1),
+                accountKey: JSONKit.str(o["account_key"], DEFAULT_ACCOUNT),
+                usedPoints: JSONKit.int(o["used_points"], -1))
+            out.append(r)
+            maxId = max(maxId, r.id)
+        }
+        recs = out
+        nextId = maxId + 1
+    }
+
+    private func persist() {
+        let arr = recs.map { r -> JSONDict in
+            JObject()
+                .put("id", r.id)
+                .put("provider", r.provider)
+                .put("day", r.day)
+                .put("status", r.status)
+                .put("message", r.message)
+                .put("points", r.points)
+                .put("created_at", r.time)
+                .put("total_points", r.totalPoints)
+                .put("streak_days", r.streakDays)
+                .put("account_key", r.accountKey)
+                .put("used_points", r.usedPoints)
+                .asDict
+        }
+        if let d = try? JSONSerialization.data(withJSONObject: arr, options: []) {
+            try? d.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    private func now() -> String { LocalEnv.nowStr() }
+
+    private static func rank(_ status: String) -> Int {
+        switch status {
+        case "fail": return 3
+        case "success": return 2
+        case "already": return 1
+        default: return 0   // idle 及其它
+        }
+    }
+
+    // ── 写 ──
+
+    /// 写入/覆盖当天某个账号的记录。同 (provider, day, account_key) 已成功时,
+    /// 后续的 fail 只合并数字,不改 status/message(用户 m24705)。
+    func upsert(_ day: String, _ r: CheckinResult, accountKey: String = DEFAULT_ACCOUNT) {
+        lock.lock(); defer { lock.unlock() }
+        let key = accountKey.isEmpty ? DEFAULT_ACCOUNT : accountKey
+        let idx = recs.firstIndex { $0.day == day && $0.provider == r.provider && $0.accountKey == key }
+        if let idx = idx {
+            let prev = recs[idx]
+            let keep = RecordMerge.keepPrev(prev.status, r.status)
+            var n = prev
+            n.status = keep ? prev.status : r.status
+            n.message = keep ? prev.message : r.message
+            n.points = keep ? prev.points : r.points
+            // -1 = 这次没读到:保留旧值,否则「成功读到 773 → 再失败一次 → 首页变 —」
+            n.totalPoints = RecordMerge.total(prev.totalPoints, r.totalPoints)
+            n.streakDays = RecordMerge.total(prev.streakDays, r.streakDays)
+            n.usedPoints = RecordMerge.total(prev.usedPoints, r.usedPoints)
+            n.time = now()
+            recs[idx] = n
+        } else {
+            recs.append(Rec(id: nextId, provider: r.provider, day: day,
+                            status: r.status, message: r.message, points: r.points,
+                            time: now(), totalPoints: r.totalPoints,
+                            streakDays: r.streakDays, accountKey: key,
+                            usedPoints: r.usedPoints))
+            nextId += 1
+        }
+        persist()
+    }
+
+    /// 只更新数字,不动 status/message;当天没记录补 idle 占位(用户 m14001)。
+    @discardableResult
+    func updateTotals(_ day: String, _ provider: String,
+                      total: Int = -1, streak: Int = -1,
+                      accountKey: String? = nil, used: Int = -1) -> Bool {
+        if total < 0 && streak < 0 && used < 0 { return false }
+        lock.lock(); defer { lock.unlock() }
+        let key = accountKey ?? DEFAULT_ACCOUNT
+        var updated = false
+        for i in recs.indices {
+            let r = recs[i]
+            let hit = r.day == day && r.provider == provider &&
+                (accountKey == nil || r.accountKey == key)
+            if hit {
+                if total >= 0 { recs[i].totalPoints = total }
+                if streak >= 0 { recs[i].streakDays = streak }
+                if used >= 0 { recs[i].usedPoints = used }
+                updated = true
+            }
+        }
+        if updated { persist(); return true }
+        // 没有当天记录 → 补一条 idle 占位
+        recs.append(Rec(id: nextId, provider: provider, day: day,
+                        status: "idle", message: "今日尚未执行", points: "",
+                        time: now(),
+                        totalPoints: total >= 0 ? total : -1,
+                        streakDays: streak >= 0 ? streak : -1,
+                        accountKey: accountKey ?? DEFAULT_ACCOUNT,
+                        usedPoints: used >= 0 ? used : -1))
+        nextId += 1
+        persist()
+        return true
+    }
+
+    /// 删掉某天某 provider 某账号的记录(重置凭据时用,只删主账号那一条)。
+    @discardableResult
+    func deleteAccount(_ day: String, _ provider: String, accountKey: String = DEFAULT_ACCOUNT) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let before = recs.count
+        recs.removeAll { $0.day == day && $0.provider == provider && $0.accountKey == accountKey }
+        let n = before - recs.count
+        if n > 0 { persist() }
+        return n
+    }
+
+    // ── 读 ──
+
+    /// 某天各服务的记录,按 provider 聚合(取「最差」那条,fail 优先)。
+    func recordsOf(_ day: String) -> [String: Rec] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: Rec] = [:]
+        for r in recs where r.day == day {
+            if let prev = out[r.provider] {
+                if HistoryStore.rank(r.status) > HistoryStore.rank(prev.status) { out[r.provider] = r }
+            } else {
+                out[r.provider] = r
+            }
+        }
+        return out
+    }
+
+    /// 多天一次取完(day -> provider -> Rec),聚合口径同上。
+    func recordsOfDays(_ days: [String]) -> [String: [String: Rec]] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: [String: Rec]] = [:]
+        let set = Set(days)
+        for r in recs where set.contains(r.day) {
+            var perDay = out[r.day] ?? [:]
+            if let prev = perDay[r.provider] {
+                if HistoryStore.rank(r.status) > HistoryStore.rank(prev.status) { perDay[r.provider] = r }
+            } else {
+                perDay[r.provider] = r
+            }
+            out[r.day] = perDay
+        }
+        return out
+    }
+
+    /// 某天某 provider 的全部账号记录(id 升序)。
+    func recordsOfProvider(_ day: String, _ provider: String) -> [Rec] {
+        lock.lock(); defer { lock.unlock() }
+        return recs.filter { $0.day == day && $0.provider == provider }.sorted { $0.id < $1.id }
+    }
+
+    /// 当天该账号是否已签过 —— 签过就把那条原记录包成 CheckinResult 返回。
+    /// 只认 success/already;fail 不算签过(用户点重试必须能重打)。
+    func doneResult(_ day: String, _ provider: String, accountKey: String = DEFAULT_ACCOUNT) -> CheckinResult? {
+        let rec = recordsOfProvider(day, provider).first { $0.accountKey == accountKey }
+        guard let rec = rec, rec.status == "success" || rec.status == "already" else { return nil }
+        return CheckinResult(provider: rec.provider, status: rec.status, message: rec.message,
+                             points: rec.points, totalPoints: rec.totalPoints,
+                             streakDays: rec.streakDays, usedPoints: rec.usedPoints)
+    }
+
+    /// 当天已签完的账号,键 `provider|account_key`(checkinAll 派 job 前一次查好)。
+    func doneMap(_ day: String) -> [String: CheckinResult] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: CheckinResult] = [:]
+        for r in recs where r.day == day && (r.status == "success" || r.status == "already") {
+            out[r.provider + "|" + r.accountKey] = CheckinResult(
+                provider: r.provider, status: r.status, message: r.message,
+                points: r.points, totalPoints: r.totalPoints,
+                streakDays: r.streakDays, usedPoints: r.usedPoints)
+        }
+        return out
+    }
+
+    /// 记录页:id 降序的最近记录,排除 idle 占位行。
+    func recentLogs(_ limit: Int) -> [Rec] {
+        lock.lock(); defer { lock.unlock() }
+        return recs.filter { $0.status != "idle" }
+            .sorted { $0.time == $1.time ? $0.id > $1.id : $0.time > $1.time }
+            .prefix(limit).map { $0 }
+    }
+
+    /// 全表统计 {"total","success","fail"}(排除 idle)。
+    func statsAll() -> JSONDict {
+        lock.lock(); defer { lock.unlock() }
+        let real = recs.filter { $0.status != "idle" }
+        let success = real.filter { $0.status == "success" || $0.status == "already" }.count
+        let fail = real.filter { $0.status == "fail" }.count
+        return JObject().put("total", real.count)
+            .put("success", success).put("fail", fail).asDict
+    }
+
+    /// 从今天往前数连续「已签到」的天数(逐行判,不经过 provider 折叠;idle 不算漏签)。
+    func streak() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        var n = 0
+        for i in 0...59 {
+            guard let d = LocalEnv.parseDay(LocalEnv.today()) else { break }
+            guard let dayDate = LocalEnv.cnCalendar.date(byAdding: .day, value: -i, to: d) else { break }
+            let day = LocalEnv.dateStr(dayDate)
+            let (has, allOk) = dayDoneLocked(day)
+            if !has { if i == 0 { continue } else { break } }
+            if allOk { n += 1 } else { if i == 0 { continue } else { break } }
+        }
+        return n
+    }
+
+    /// 某天是否「全部签完」:(有非 idle 记录, 每条都 success/already)。
+    func dayDone(_ day: String) -> (Bool, Bool) {
+        lock.lock(); defer { lock.unlock() }
+        return dayDoneLocked(day)
+    }
+
+    private func dayDoneLocked(_ day: String) -> (Bool, Bool) {
+        var has = false
+        var allOk = true
+        for r in recs where r.day == day && r.status != "idle" {
+            has = true
+            if r.status != "success" && r.status != "already" { allOk = false; break }
+        }
+        return (has, has && allOk)
+    }
+}
+
+// MARK: - Core/JSONKit.swift
+
+// MARK: - JSON 便捷层(对应 Kotlin 的 org.json.JSONObject/JSONArray 用法)
+//
+// 整个 /api 契约是动态 JSON,前端 app.js 只认字段名,不关心类型细节。
+// 这里用 JSONSerialization + [String: Any] 直接对齐 Kotlin 侧的写法:
+//   JSONObject.NULL            -> NSNull()
+//   put(k, v)                  -> dict[k] = v
+//   optString(k, def)          -> str(obj[k]) ?? def
+//   optInt/optDouble/optBool   -> int()/dbl()/bool()
+//   toString()                 -> JSON 字符串(UTF-8,中文不转义由前端自行处理——
+//                                 JSONSerialization 默认不转义非 ASCII,行为一致)
+
+typealias JSONDict = [String: Any]
+
+let jnull = NSNull()
+
+enum JSONKit {
+    /// 解析对象;失败返回 nil(对应 Kotlin 的 try { JSONObject(s) } catch { null })
+    static func parseObj(_ s: String) -> JSONDict? {
+        guard let d = s.data(using: .utf8) else { return nil }
+        return parseObj(d)
+    }
+
+    static func parseObj(_ d: Data) -> JSONDict? {
+        (try? JSONSerialization.jsonObject(with: d, options: [.fragmentsAllowed])) as? JSONDict
+    }
+
+    static func parseAny(_ s: String) -> Any? {
+        guard let d = s.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: d, options: [.fragmentsAllowed])
+    }
+
+    /// 序列化为 JSON 字符串;失败返回 "null"(与 Kotlin JSONObject.toString 不抛异常的兜底一致)
+    static func stringify(_ o: Any) -> String {
+        guard JSONSerialization.isValidJSONObject(o) || o is NSNull || o is String || o is NSNumber || o is Bool else {
+            // 容忍 [String] 等基础容器
+            if let arr = o as? [Any], JSONSerialization.isValidJSONObject(arr) {
+                return rawString(arr) ?? "null"
+            }
+            return "null"
+        }
+        return rawString(o) ?? "null"
+    }
+
+    private static func rawString(_ o: Any) -> String? {
+        guard let d = try? JSONSerialization.data(withJSONObject: o, options: []) else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    // ── 取值助手(对齐 org.json 的 opt 系列;NSNull 一律按缺省处理) ──
+
+    static func str(_ o: Any?, _ def: String = "") -> String {
+        guard let v = o, !(v is NSNull) else { return def }
+        switch v {
+        case let s as String: return s
+        case let n as NSNumber: return n.stringValue
+        case let b as Bool: return b ? "true" : "false"
+        default: return def
+        }
+    }
+
+    static func int(_ o: Any?, _ def: Int = 0) -> Int {
+        guard let v = o, !(v is NSNull) else { return def }
+        switch v {
+        case let n as NSNumber: return n.intValue
+        case let s as String: return Int(s) ?? def
+        default: return def
+        }
+    }
+
+    static func int64(_ o: Any?, _ def: Int64 = 0) -> Int64 {
+        guard let v = o, !(v is NSNull) else { return def }
+        switch v {
+        case let n as NSNumber: return n.int64Value
+        case let s as String: return Int64(s) ?? def
+        default: return def
+        }
+    }
+
+    static func dbl(_ o: Any?, _ def: Double = 0.0) -> Double {
+        guard let v = o, !(v is NSNull) else { return def }
+        switch v {
+        case let n as NSNumber: return n.doubleValue
+        case let s as String: return Double(s) ?? def
+        default: return def
+        }
+    }
+
+    static func bool(_ o: Any?, _ def: Bool = false) -> Bool {
+        guard let v = o, !(v is NSNull) else { return def }
+        switch v {
+        case let b as Bool: return b
+        case let n as NSNumber: return n.boolValue
+        case let s as String:
+            if s == "true" { return true }
+            if s == "false" { return false }
+            return def
+        default: return def
+        }
+    }
+
+    static func obj(_ o: Any?) -> JSONDict? { o as? JSONDict }
+    static func arr(_ o: Any?) -> [Any]? { o as? [Any] }
+
+    /// JSONObject.quote 的等价物:把任意字符串变成合法 JSON 字符串字面量(带引号)。
+    /// 桥接回灌 __signhubResolve 时必须用它,否则内容里有引号/换行会把页面 JS 打炸。
+    static func quote(_ s: String) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: [s], options: [.fragmentsAllowed]),
+              let raw = String(data: d, encoding: .utf8) else { return "\"\"" }
+        // 序列化单元素数组后剥掉首尾的 [ ]
+        if raw.hasPrefix("[") && raw.hasSuffix("]") {
+            return String(raw.dropFirst().dropLast())
+        }
+        return raw
+    }
+
+    /// Cookie 串解析:"a=1; b=2" -> ["a": "1"]
+    static func parseCookie(_ header: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for part in header.split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if kv.count == 2 {
+                out[String(kv[0]).trimmingCharacters(in: .whitespaces)] =
+                    String(kv[1]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return out
+    }
+}
+
+// MARK: - JSONObject 风格的构建器(让移植代码读起来跟 Kotlin 一致)
+
+/// 可变 JSON 对象构建器。链式 put,最后 toString()。
+final class JObject {
+    var dict: JSONDict = [:]
+    init(_ d: JSONDict = [:]) { dict = d }
+
+    @discardableResult func put(_ k: String, _ v: Any?) -> JObject {
+        if let v = v { dict[k] = v } else { dict[k] = jnull }
+        return self
+    }
+    @discardableResult func putNull(_ k: String) -> JObject { dict[k] = jnull; return self }
+    @discardableResult func put(_ k: String, _ v: String) -> JObject { dict[k] = v; return self }
+    @discardableResult func put(_ k: String, _ v: Int) -> JObject { dict[k] = v; return self }
+    @discardableResult func put(_ k: String, _ v: Int64) -> JObject { dict[k] = v; return self }
+    @discardableResult func put(_ k: String, _ v: Double) -> JObject { dict[k] = v; return self }
+    @discardableResult func put(_ k: String, _ v: Bool) -> JObject { dict[k] = v; return self }
+    @discardableResult func putObj(_ k: String, _ build: (JObject) -> Void) -> JObject {
+        let o = JObject(); build(o); dict[k] = o.dict; return self
+    }
+    @discardableResult func putArr(_ k: String, _ build: (JArray) -> Void) -> JObject {
+        let a = JArray(); build(a); dict[k] = a.items; return self
+    }
+    func opt(_ k: String) -> Any? { dict[k] }
+    func optString(_ k: String, _ def: String = "") -> String { JSONKit.str(dict[k], def) }
+    func optInt(_ k: String, _ def: Int = 0) -> Int { JSONKit.int(dict[k], def) }
+    func optInt64(_ k: String, _ def: Int64 = 0) -> Int64 { JSONKit.int64(dict[k], def) }
+    func optDouble(_ k: String, _ def: Double = 0.0) -> Double { JSONKit.dbl(dict[k], def) }
+    func optBool(_ k: String, _ def: Bool = false) -> Bool { JSONKit.bool(dict[k], def) }
+    func optJSONObject(_ k: String) -> JSONDict? { dict[k] as? JSONDict }
+    func optJSONArray(_ k: String) -> [Any]? { dict[k] as? [Any] }
+    func has(_ k: String) -> Bool { dict[k] != nil && !(dict[k] is NSNull) }
+    func toString() -> String { JSONKit.stringify(dict) }
+    var asDict: JSONDict { dict }
+}
+
+/// 可变 JSON 数组构建器。
+final class JArray {
+    var items: [Any] = []
+    func put(_ v: Any) { items.append(v) }
+    func put(_ v: String) { items.append(v) }
+    func put(_ v: Int) { items.append(v) }
+    func put(_ v: Double) { items.append(v) }
+    func put(_ v: Bool) { items.append(v) }
+    func putObj(_ build: (JObject) -> Void) { let o = JObject(); build(o); items.append(o.dict) }
+    var length: Int { items.count }
+    func opt(_ i: Int) -> Any? { i >= 0 && i < items.count ? items[i] : nil }
+    func optJSONObject(_ i: Int) -> JSONDict? { opt(i) as? JSONDict }
+    func toString() -> String { JSONKit.stringify(items) }
+    var asAny: Any { items }
+}
+
+// MARK: - SharedPreferences 等价物(Kotlin 侧大量使用,统一走 UserDefaults)
+
+enum SHKV {
+    static func u(_ store: String) -> UserDefaults {
+        // 每个"SharedPreferences 文件"对应一个 suite 域;用标准域 + 前缀最省事
+        UserDefaults.standard
+    }
+
+    static func getString(_ store: String, _ key: String, _ def: String = "") -> String {
+        u(store).stringForKey(prefixed(store, key)) ?? def
+    }
+
+    static func setString(_ store: String, _ key: String, _ v: String) {
+        u(store).set(v, forKey: prefixed(store, key))
+    }
+
+    static func getInt(_ store: String, _ key: String, _ def: Int = 0) -> Int {
+        let v = u(store).object(forKey: prefixed(store, key))
+        if let n = v as? NSNumber { return n.intValue }
+        if let s = v as? String { return Int(s) ?? def }
+        return def
+    }
+
+    static func setInt(_ store: String, _ key: String, _ v: Int) {
+        u(store).set(v, forKey: prefixed(store, key))
+    }
+
+    static func getLong(_ store: String, _ key: String, _ def: Int64 = 0) -> Int64 {
+        let v = u(store).object(forKey: prefixed(store, key))
+        if let n = v as? NSNumber { return n.int64Value }
+        return def
+    }
+
+    static func setLong(_ store: String, _ key: String, _ v: Int64) {
+        u(store).set(NSNumber(value: v), forKey: prefixed(store, key))
+    }
+
+    static func getBool(_ store: String, _ key: String, _ def: Bool = false) -> Bool {
+        let v = u(store).object(forKey: prefixed(store, key))
+        if let b = v as? Bool { return b }
+        if let n = v as? NSNumber { return n.boolValue }
+        return def
+    }
+
+    static func setBool(_ store: String, _ key: String, _ v: Bool) {
+        u(store).set(v, forKey: prefixed(store, key))
+    }
+
+    static func remove(_ store: String, _ key: String) {
+        u(store).removeObject(forKey: prefixed(store, key))
+    }
+
+    static func clear(_ store: String) {
+        let d = u(store)
+        for k in d.dictionaryRepresentation().keys where k.hasPrefix(store + ".") {
+            d.removeObject(forKey: k)
+        }
+    }
+
+    private static func prefixed(_ store: String, _ key: String) -> String { store + "." + key }
+}
+
+// MARK: - Core/LocalEnv.swift
+
+// MARK: - 全局环境(版本号 / 时区 / 时间格式化)
+//
+// Kotlin 侧全部日期口径是 Asia/Shanghai(README:时间与 day 统一用北京时区,
+// 避免设备时区不是 UTC+8 时记录对不上)。iOS 侧保持同一口径。
+
+enum LocalEnv {
+    static let VERSION_NAME = "3.2.3"
+    static let VERSION_CODE = 398
+
+    /// 东八区。所有"今天是哪一天"的判断都用它,不用设备本地时区。
+    static let cnTimeZone = TimeZone(identifier: "Asia/Shanghai")!
+
+    static var cnCalendar: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = cnTimeZone
+        return c
+    }
+
+    /// 今天(北京时区)的 ISO 日期 "yyyy-MM-dd"。对应 LocalApi.today()/todayStatic()。
+    static func today(_ d: Date = Date()) -> String {
+        dateStr(d)
+    }
+
+    static func dateStr(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = cnTimeZone
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f.string(from: d)
+    }
+
+    /// "yyyy-MM-dd HH:mm:ss"(北京时区)。对应 Kotlin LocalDateTime.now(Asia/Shanghai)。
+    static func nowStr(_ d: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        f.timeZone = cnTimeZone
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f.string(from: d)
+    }
+
+    /// "MM-dd HH:mm"(北京时区),autoStatus 的 next_pick_at 用。
+    static func shortCN(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        f.timeZone = cnTimeZone
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f.string(from: d)
+    }
+
+    /// 解析 "yyyy-MM-dd"。失败返回 nil。
+    static func parseDay(_ s: String) -> Date? {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = cnTimeZone
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f.date(from: s)
+    }
+
+    /// "日一二三四五六" 的星期字符(对齐 Kotlin `"日一二三四五六"[dayOfWeek % 7]`)。
+    static func weekdayChar(_ day: String) -> String {
+        guard let d = parseDay(day) else { return "?" }
+        let wd = cnCalendar.component(.weekday, from: d) // 1=周日
+        let table = Array("日一二三四五六")
+        return String(table[(wd - 1) % 7])
+    }
+
+    /// 今天在东八区零点以来的毫秒数(供调度器算"今天 HH:mm 还过没过")。
+    static func millisOfDayCN(_ d: Date = Date()) -> Int {
+        let c = cnCalendar.dateComponents([.hour, .minute, .second], from: d)
+        return (c.hour ?? 0) * 3600 + (c.minute ?? 0) * 60 + (c.second ?? 0)
+    }
+
+    /// 把 "HH:mm" 解析成今天(东八区)的日期;解析失败回落 08:30。
+    static func timeToTodayCN(_ hhmm: String) -> Date {
+        let parts = hhmm.split(separator: ":")
+        var h = 8, m = 30
+        if parts.count == 2, let hh = Int(parts[0]), let mm = Int(parts[1]) {
+            h = min(max(hh, 0), 23); m = min(max(mm, 0), 59)
+        }
+        return cnCalendar.date(bySettingHour: h, minute: m, second: 0, of: Date()) ?? Date()
+    }
+
+    static func fmt(_ v: Double) -> String {
+        if v == v.rounded(.towardZero) && abs(v) < 1e12 { return String(Int(v)) }
+        return String(format: "%.1f", v)
+    }
+}
+
+// MARK: - Core/MultiAccounts.swift
+
+// MARK: - 多账号存储(对齐 MultiAccounts.kt / WbMulti.kt)
+//
+// Trae / Qoder / MiniMax / 华为 / WorkBuddy 各一份 JSON 列表存 UserDefaults,
+// 凭据经 SecretBox 加密。语义与 Kotlin 严格对齐:
+//  - id 缺失按凭据内容算稳定哈希(时间戳兜底会让按 id 更新/删除全部失效);
+//  - fromJson 先解密再算 id(密文每次 IV 不同,用密文算哈希 id 会漂移);
+//  - upsert 按"同一个人"判重(uid 优先),命中保留旧 id、入参空字段沿用旧值;
+//  - decryptOrEmpty / encryptKeep 保护"解不开 → 保存 → 抹掉"链路。
+
+enum AccountIds {
+    /// 由凭据内容算稳定 id:"acc-" + sha256("signhub-acc:"+src) 前 8 字节 hex。
+    static func stable(_ parts: String...) -> String {
+        let src = parts.filter { !$0.isEmpty }.joined(separator: "|")
+        if src.isEmpty { return "acc-\(Int(Date().timeIntervalSince1970 * 1000))" }
+        let d = SHA256.hash(data: Data("signhub-acc:\(src)".utf8))
+        let hex = d.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "acc-" + hex
+    }
+}
+
+// JSON 存取公共层
+enum AccountListStore {
+    static func rawList(_ pref: String) -> [JSONDict] {
+        let raw = SHKV.getString(pref, "list", "")
+        if raw.isEmpty { return [] }
+        guard let any = JSONKit.parseAny(raw) as? [Any] else {
+            // 解析失败:原文保留,不覆盖
+            SHKV.setString(pref, "list_broken", raw)
+            return []
+        }
+        return any.compactMap { $0 as? JSONDict }
+    }
+
+    static func saveList(_ pref: String, _ items: [JSONDict]) {
+        let arr = items.map { $0 as Any }
+        SHKV.setString(pref, "list", JSONKit.stringify(arr))
+    }
+}
+
+// ─────────────────────────── Trae Solo ───────────────────────────
+
+struct TraeAccount {
+    var id: String
+    var token: String = ""
+    var session: String = ""
+    var deviceId: String = ""
+    var global: Bool = false
+    var lastStatus: String = ""
+    var lastMessage: String = ""
+    var lastCheckAt: Int64 = 0
+    var totalPoints: Int = -1
+    var streakDays: Int = -1
+    var usedPoints: Int = -1
+    var tokenRaw: String = ""
+    var sessionRaw: String = ""
+    /// 账号昵称(GetUserInfo 的 ScreenName),登录后由 Nicknames 后台补
+    var nickname: String = ""
+    /// 手机号打码串(上游原样,如 166******71)
+    var phone: String = ""
+    /// JWT 里的上游 uid(不随登录轮换,"同一个人"的判据)
+    var uid: String = ""
+    /// 用户自定义显示名,留空用自动名
+    var alias: String = ""
+
+    var displayName: String {
+        if !alias.isEmpty { return alias }
+        if !phone.isEmpty { return phone }
+        if !nickname.isEmpty { return nickname }
+        if !token.isEmpty { return "Trae · " + String(token.suffix(6)) }
+        if !session.isEmpty { return "Trae · session " + String(session.suffix(6)) }
+        return "Trae 账号"
+    }
+
+    var metaLine: String {
+        var parts: [String] = []
+        if !deviceId.isEmpty { parts.append("设备 \(deviceId)") }
+        parts.append(global ? "国际版" : "国内版")
+        return parts.joined(separator: " · ")
+    }
+
+    func toDict() -> JSONDict {
+        JObject()
+            .put("id", id)
+            .put("token", SecretBox.encryptKeep(token, tokenRaw))
+            .put("session", SecretBox.encryptKeep(session, sessionRaw))
+            .put("deviceId", deviceId).put("global", global)
+            .put("lastStatus", lastStatus).put("lastMessage", lastMessage)
+            .put("lastCheckAt", lastCheckAt).put("totalPoints", totalPoints)
+            .put("streakDays", streakDays).put("usedPoints", usedPoints)
+            .put("nickname", nickname).put("phone", phone)
+            .put("uid", uid).put("alias", alias)
+            .asDict
+    }
+
+    static func fromDict(_ o: JSONDict) -> TraeAccount {
+        let tokRaw = JSONKit.str(o["token"])
+        let sesRaw = JSONKit.str(o["session"])
+        let tok = SecretBox.decryptOrEmpty(tokRaw)
+        let ses = SecretBox.decryptOrEmpty(sesRaw)
+        var a = TraeAccount(
+            id: JSONKit.str(o["id"]),
+            token: tok, session: ses,
+            deviceId: JSONKit.str(o["deviceId"]),
+            global: JSONKit.bool(o["global"]),
+            lastStatus: JSONKit.str(o["lastStatus"]),
+            lastMessage: JSONKit.str(o["lastMessage"]),
+            lastCheckAt: JSONKit.int64(o["lastCheckAt"]),
+            totalPoints: JSONKit.int(o["totalPoints"], -1),
+            streakDays: JSONKit.int(o["streakDays"], -1),
+            usedPoints: JSONKit.int(o["usedPoints"], -1),
+            tokenRaw: tokRaw, sessionRaw: sesRaw,
+            nickname: JSONKit.str(o["nickname"]),
+            phone: JSONKit.str(o["phone"]),
+            uid: JSONKit.str(o["uid"]),
+            alias: JSONKit.str(o["alias"]))
+        if a.id.isEmpty {
+            a.id = AccountIds.stable(tok, ses, a.deviceId)
+        }
+        if a.uid.isEmpty && tok.count >= 10 { a.uid = LocalCheckin.jwtUid(tok) }
+        return a
+    }
+
+    /// 同一个人(uid / token / session 任一相同)
+    static func same(_ a: TraeAccount, _ b: TraeAccount) -> Bool {
+        (!a.uid.isEmpty && a.uid == b.uid) ||
+        (!a.token.isEmpty && a.token == b.token) ||
+        (!a.session.isEmpty && a.session == b.session)
+    }
+}
+
+enum TraeAccountStore {
+    private static let PREF = "trae_accounts"
+
+    static func all() -> [TraeAccount] {
+        AccountListStore.rawList(PREF).map { TraeAccount.fromDict($0) }
+    }
+
+    static func save(_ list: [TraeAccount]) {
+        AccountListStore.saveList(PREF, list.map { $0.toDict() })
+    }
+
+    /// 同一个人就替换(命中保留旧 id,空字段沿用旧值),否则追加。
+    @discardableResult
+    static func upsert(_ acc: TraeAccount) -> TraeAccount {
+        var list = all()
+        if let idx = list.firstIndex(where: { TraeAccount.same($0, acc) }) {
+            let old = list[idx]
+            var merged = acc
+            merged.id = old.id
+            if merged.token.isEmpty { merged.token = old.token; merged.tokenRaw = old.tokenRaw }
+            if merged.session.isEmpty { merged.session = old.session; merged.sessionRaw = old.sessionRaw }
+            if merged.uid.isEmpty { merged.uid = old.uid }
+            if merged.deviceId.isEmpty { merged.deviceId = old.deviceId }
+            if merged.nickname.isEmpty { merged.nickname = old.nickname }
+            if merged.phone.isEmpty { merged.phone = old.phone }
+            if merged.alias.isEmpty { merged.alias = old.alias }
+            list[idx] = merged
+            save(list)
+            return merged
+        }
+        list.append(acc)
+        save(list)
+        return acc
+    }
+
+    /// 整条替换(update 语义:调用方已构造完整记录)
+    static func update(_ acc: TraeAccount) {
+        var list = all()
+        if let idx = list.firstIndex(where: { $0.id == acc.id }) {
+            list[idx] = acc
+            save(list)
+        }
+    }
+
+    static func remove(_ id: String) {
+        save(all().filter { $0.id != id })
+    }
+}
+
+// ─────────────────────────── Qoder ───────────────────────────
+
+struct QoderAccount {
+    var id: String
+    var token: String = ""
+    var refresh: String = ""
+    var uid: String = ""
+    var machineId: String = ""
+    var region: String = "cn"
+    var lastStatus: String = ""
+    var lastMessage: String = ""
+    var lastCheckAt: Int64 = 0
+    var totalPoints: Int = -1
+    var streakDays: Int = -1
+    var usedPoints: Int = -1
+    var tokenRaw: String = ""
+    var refreshRaw: String = ""
+    var nickname: String = ""
+    var phone: String = ""
+    var alias: String = ""
+
+    var displayName: String {
+        if !alias.isEmpty { return alias }
+        if !phone.isEmpty { return phone }
+        if !nickname.isEmpty { return nickname }
+        if !uid.isEmpty { return "Qoder · " + String(uid.prefix(8)) }
+        if !refresh.isEmpty { return "Qoder · " + String(refresh.suffix(6)) }
+        if !token.isEmpty { return "Qoder · " + String(token.suffix(6)) }
+        return "Qoder 账号"
+    }
+
+    var metaLine: String {
+        var parts: [String] = []
+        if !token.isEmpty { parts.append("dt- token") }
+        if !refresh.isEmpty { parts.append("drt- 自动续期") }
+        if !machineId.isEmpty { parts.append("设备指纹已填") }
+        return parts.joined(separator: " · ").isEmpty ? "仅 refreshToken" : parts.joined(separator: " · ")
+    }
+
+    func toDict() -> JSONDict {
+        JObject()
+            .put("id", id)
+            .put("token", SecretBox.encryptKeep(token, tokenRaw))
+            .put("refresh", SecretBox.encryptKeep(refresh, refreshRaw))
+            .put("uid", uid).put("machineId", machineId).put("region", region)
+            .put("lastStatus", lastStatus).put("lastMessage", lastMessage)
+            .put("lastCheckAt", lastCheckAt).put("totalPoints", totalPoints)
+            .put("streakDays", streakDays).put("usedPoints", usedPoints)
+            .put("nickname", nickname).put("phone", phone).put("alias", alias)
+            .asDict
+    }
+
+    static func fromDict(_ o: JSONDict) -> QoderAccount {
+        let tokRaw = JSONKit.str(o["token"])
+        let refRaw = JSONKit.str(o["refresh"])
+        let tok = SecretBox.decryptOrEmpty(tokRaw)
+        let ref = SecretBox.decryptOrEmpty(refRaw)
+        var a = QoderAccount(
+            id: JSONKit.str(o["id"]),
+            token: tok, refresh: ref,
+            uid: JSONKit.str(o["uid"]),
+            machineId: JSONKit.str(o["machineId"]),
+            region: JSONKit.str(o["region"], "cn"),
+            lastStatus: JSONKit.str(o["lastStatus"]),
+            lastMessage: JSONKit.str(o["lastMessage"]),
+            lastCheckAt: JSONKit.int64(o["lastCheckAt"]),
+            totalPoints: JSONKit.int(o["totalPoints"], -1),
+            streakDays: JSONKit.int(o["streakDays"], -1),
+            usedPoints: JSONKit.int(o["usedPoints"], -1),
+            tokenRaw: tokRaw, refreshRaw: refRaw,
+            nickname: JSONKit.str(o["nickname"]),
+            phone: JSONKit.str(o["phone"]),
+            alias: JSONKit.str(o["alias"]))
+        if a.id.isEmpty { a.id = AccountIds.stable(a.uid, ref, tok) }
+        return a
+    }
+
+    static func same(_ a: QoderAccount, _ b: QoderAccount) -> Bool {
+        (!a.refresh.isEmpty && a.refresh == b.refresh) ||
+        (!a.token.isEmpty && a.token == b.token) ||
+        (!a.uid.isEmpty && a.uid == b.uid)
+    }
+}
+
+enum QoderAccountStore {
+    private static let PREF = "qoder_accounts"
+
+    static func all() -> [QoderAccount] {
+        AccountListStore.rawList(PREF).map { QoderAccount.fromDict($0) }
+    }
+
+    static func save(_ list: [QoderAccount]) {
+        AccountListStore.saveList(PREF, list.map { $0.toDict() })
+    }
+
+    @discardableResult
+    static func upsert(_ acc: QoderAccount) -> QoderAccount {
+        var list = all()
+        if let idx = list.firstIndex(where: { QoderAccount.same($0, acc) }) {
+            let old = list[idx]
+            var merged = acc
+            merged.id = old.id
+            if merged.token.isEmpty { merged.token = old.token; merged.tokenRaw = old.tokenRaw }
+            if merged.refresh.isEmpty { merged.refresh = old.refresh; merged.refreshRaw = old.refreshRaw }
+            if merged.uid.isEmpty { merged.uid = old.uid }
+            if merged.machineId.isEmpty { merged.machineId = old.machineId }
+            if merged.nickname.isEmpty { merged.nickname = old.nickname }
+            if merged.phone.isEmpty { merged.phone = old.phone }
+            if merged.alias.isEmpty { merged.alias = old.alias }
+            list[idx] = merged
+            save(list)
+            return merged
+        }
+        list.append(acc)
+        save(list)
+        return acc
+    }
+
+    static func update(_ acc: QoderAccount) {
+        var list = all()
+        if let idx = list.firstIndex(where: { $0.id == acc.id }) {
+            list[idx] = acc
+            save(list)
+        }
+    }
+
+    static func remove(_ id: String) {
+        save(all().filter { $0.id != id })
+    }
+}
+
+// ─────────────────────────── MiniMax Code ───────────────────────────
+
+struct MmAccount {
+    var id: String
+    var token: String = ""
+    var userId: String = ""
+    var deviceId: String = ""
+    var lastStatus: String = ""
+    var lastMessage: String = ""
+    var lastCheckAt: Int64 = 0
+    var totalPoints: Int = -1
+    var streakDays: Int = -1
+    var usedPoints: Int = -1
+    var tokenRaw: String = ""
+    var nickname: String = ""
+    var phone: String = ""
+    var alias: String = ""
+
+    var displayName: String {
+        if !alias.isEmpty { return alias }
+        if !phone.isEmpty { return phone }
+        if !nickname.isEmpty { return nickname }
+        if !userId.isEmpty { return "MiniMax · " + String(userId.prefix(8)) }
+        if !token.isEmpty { return "MiniMax · " + String(token.suffix(6)) }
+        return "MiniMax 账号"
+    }
+
+    var metaLine: String {
+        var parts: [String] = []
+        if !deviceId.isEmpty { parts.append("设备 " + String(deviceId.prefix(8))) }
+        parts.append("mmoat_ token")
+        return parts.joined(separator: " · ")
+    }
+
+    func toDict() -> JSONDict {
+        JObject()
+            .put("id", id)
+            .put("token", SecretBox.encryptKeep(token, tokenRaw))
+            .put("userId", userId).put("deviceId", deviceId)
+            .put("lastStatus", lastStatus).put("lastMessage", lastMessage)
+            .put("lastCheckAt", lastCheckAt).put("totalPoints", totalPoints)
+            .put("streakDays", streakDays).put("usedPoints", usedPoints)
+            .put("nickname", nickname).put("phone", phone).put("alias", alias)
+            .asDict
+    }
+
+    static func fromDict(_ o: JSONDict) -> MmAccount {
+        let tokRaw = JSONKit.str(o["token"])
+        let tok = SecretBox.decryptOrEmpty(tokRaw)
+        var a = MmAccount(
+            id: JSONKit.str(o["id"]),
+            token: tok,
+            userId: JSONKit.str(o["userId"]),
+            deviceId: JSONKit.str(o["deviceId"]),
+            lastStatus: JSONKit.str(o["lastStatus"]),
+            lastMessage: JSONKit.str(o["lastMessage"]),
+            lastCheckAt: JSONKit.int64(o["lastCheckAt"]),
+            totalPoints: JSONKit.int(o["totalPoints"], -1),
+            streakDays: JSONKit.int(o["streakDays"], -1),
+            usedPoints: JSONKit.int(o["usedPoints"], -1),
+            tokenRaw: tokRaw,
+            nickname: JSONKit.str(o["nickname"]),
+            phone: JSONKit.str(o["phone"]),
+            alias: JSONKit.str(o["alias"]))
+        if a.id.isEmpty { a.id = AccountIds.stable(a.userId, tok) }
+        return a
+    }
+
+    static func same(_ a: MmAccount, _ b: MmAccount) -> Bool {
+        (!a.token.isEmpty && a.token == b.token) ||
+        (!a.userId.isEmpty && a.userId == b.userId)
+    }
+}
+
+enum MmAccountStore {
+    private static let PREF = "mm_accounts"
+
+    static func all() -> [MmAccount] {
+        AccountListStore.rawList(PREF).map { MmAccount.fromDict($0) }
+    }
+
+    static func save(_ list: [MmAccount]) {
+        AccountListStore.saveList(PREF, list.map { $0.toDict() })
+    }
+
+    @discardableResult
+    static func upsert(_ acc: MmAccount) -> MmAccount {
+        var list = all()
+        if let idx = list.firstIndex(where: { MmAccount.same($0, acc) }) {
+            let old = list[idx]
+            var merged = acc
+            merged.id = old.id
+            if merged.token.isEmpty { merged.token = old.token; merged.tokenRaw = old.tokenRaw }
+            if merged.userId.isEmpty { merged.userId = old.userId }
+            if merged.deviceId.isEmpty { merged.deviceId = old.deviceId }
+            if merged.nickname.isEmpty { merged.nickname = old.nickname }
+            if merged.phone.isEmpty { merged.phone = old.phone }
+            if merged.alias.isEmpty { merged.alias = old.alias }
+            list[idx] = merged
+            save(list)
+            return merged
+        }
+        list.append(acc)
+        save(list)
+        return acc
+    }
+
+    static func update(_ acc: MmAccount) {
+        var list = all()
+        if let idx = list.firstIndex(where: { $0.id == acc.id }) {
+            list[idx] = acc
+            save(list)
+        }
+    }
+
+    static func remove(_ id: String) {
+        save(all().filter { $0.id != id })
+    }
+}
+
+// ─────────────────────────── 华为码道 ───────────────────────────
+
+struct HwAccount {
+    var id: String
+    var cookie: String = ""
+    /// auth 域 Cookie(静默重登的钥匙),按账号存,不能共用
+    var authCookie: String = ""
+    var lastStatus: String = ""
+    var lastMessage: String = ""
+    var lastCheckAt: Int64 = 0
+    var totalPoints: Int = -1
+    var streakDays: Int = -1
+    var usedPoints: Int = -1
+    var cookieRaw: String = ""
+    var authCookieRaw: String = ""
+    var nickname: String = ""
+    var alias: String = ""
+
+    var displayName: String {
+        if !alias.isEmpty { return alias }
+        if !nickname.isEmpty { return nickname }
+        return "华为 · " + shortId
+    }
+
+    /// cookie 里 agencyID 的后 6 位;取不到用 id 前 6 位。
+    var shortId: String {
+        let v = HwAccount.agencyOf(cookie)
+        if v.count >= 6 { return String(v.suffix(6)) }
+        return String(id.prefix(6))
+    }
+
+    var metaLine: String {
+        var parts: [String] = []
+        parts.append(cookie.contains("agencyID=") ? "含 agencyID" : "缺 agencyID")
+        parts.append("Cookie \(cookie.count) 字符")
+        return parts.joined(separator: " · ")
+    }
+
+    func toDict() -> JSONDict {
+        JObject()
+            .put("id", id)
+            .put("cookie", SecretBox.encryptKeep(cookie, cookieRaw))
+            .put("authCookie", SecretBox.encryptKeep(authCookie, authCookieRaw))
+            .put("lastStatus", lastStatus).put("lastMessage", lastMessage)
+            .put("lastCheckAt", lastCheckAt).put("totalPoints", totalPoints)
+            .put("streakDays", streakDays).put("usedPoints", usedPoints)
+            .put("nickname", nickname).put("alias", alias)
+            .asDict
+    }
+
+    // 账号身份键:优先 agencyID,拿不到回退整条 Cookie。
+    static func identityOf(_ cookie: String) -> String {
+        let a = agencyOf(cookie)
+        return a.isEmpty ? "cookie:" + cookie : "agency:" + a
+    }
+
+    static func agencyOf(_ cookie: String) -> String {
+        if let m = cookie.range(of: #"agencyID=([^;]+)"#, options: .regularExpression) {
+            var v = String(cookie[m])
+            if let eq = v.firstIndex(of: "=") { v = String(v[v.index(after: eq)...]) }
+            return v.trimmingCharacters(in: .whitespaces)
+        }
+        return ""
+    }
+
+    /// 键派生:identityOf 的 md5 前 12 位(HwTodayMark / HwVerified 分桶共用)。
+    static func keyOf(_ cookie: String) -> String {
+        if cookie.isEmpty { return "" }
+        let d = Insecure.MD5.hash(data: Data(identityOf(cookie).utf8))
+        return d.prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func fromDict(_ o: JSONDict) -> HwAccount {
+        let raw = JSONKit.str(o["cookie"])
+        let authRaw = JSONKit.str(o["authCookie"])
+        let ck = SecretBox.decryptOrEmpty(raw)
+        var a = HwAccount(
+            id: JSONKit.str(o["id"]),
+            cookie: ck,
+            authCookie: SecretBox.decryptOrEmpty(authRaw),
+            lastStatus: JSONKit.str(o["lastStatus"]),
+            lastMessage: JSONKit.str(o["lastMessage"]),
+            lastCheckAt: JSONKit.int64(o["lastCheckAt"]),
+            totalPoints: JSONKit.int(o["totalPoints"], -1),
+            streakDays: JSONKit.int(o["streakDays"], -1),
+            usedPoints: JSONKit.int(o["usedPoints"], -1),
+            cookieRaw: raw, authCookieRaw: authRaw,
+            nickname: JSONKit.str(o["nickname"]),
+            alias: JSONKit.str(o["alias"]))
+        if a.id.isEmpty { a.id = AccountIds.stable(HwAccount.identityOf(ck)) }
+        return a
+    }
+}
+
+enum HwAccountStore {
+    private static let PREF = "hw_accounts"
+
+    static func all() -> [HwAccount] {
+        AccountListStore.rawList(PREF).map { HwAccount.fromDict($0) }
+    }
+
+    static func save(_ list: [HwAccount]) {
+        AccountListStore.saveList(PREF, list.map { $0.toDict() })
+    }
+
+    /// 三级判重(identity → cookie → agency 短 id),命中即保留旧 id。
+    @discardableResult
+    static func upsert(_ acc: HwAccount) -> HwAccount {
+        var list = all()
+        let idx = list.firstIndex { old in
+            if !acc.cookie.isEmpty && !old.cookie.isEmpty {
+                if HwAccount.identityOf(old.cookie) == HwAccount.identityOf(acc.cookie) { return true }
+            }
+            return !acc.id.isEmpty && old.id == acc.id
+        }
+        if let idx = idx {
+            let old = list[idx]
+            var merged = acc
+            merged.id = old.id
+            if merged.cookie.isEmpty { merged.cookie = old.cookie; merged.cookieRaw = old.cookieRaw }
+            if merged.authCookie.isEmpty { merged.authCookie = old.authCookie; merged.authCookieRaw = old.authCookieRaw }
+            if merged.nickname.isEmpty { merged.nickname = old.nickname }
+            if merged.alias.isEmpty { merged.alias = old.alias }
+            list[idx] = merged
+            save(list)
+            return merged
+        }
+        list.append(acc)
+        save(list)
+        return acc
+    }
+
+    static func update(_ acc: HwAccount) {
+        var list = all()
+        if let idx = list.firstIndex(where: { $0.id == acc.id }) {
+            list[idx] = acc
+            save(list)
+        }
+    }
+
+    static func remove(_ id: String) {
+        save(all().filter { $0.id != id })
+    }
+}
+
+// ─────────────────────────── WorkBuddy ───────────────────────────
+
+struct WbAccount {
+    var id: String
+    var uid: String = ""
+    var nickname: String = ""
+    var email: String = ""
+    var enterpriseId: String = ""
+    var accessToken: String = ""
+    var refreshToken: String = ""
+    var domain: String = ""
+    var variant: String = "cn"   // cn | ai
+    var expiresAt: Int64 = 0
+    var createdAt: Int64 = 0
+    var lastStatus: String = ""
+    var lastMessage: String = ""
+    var lastCheckAt: Int64 = 0
+    var totalPoints: Int = -1
+    var streakDays: Int = -1
+    var usedPoints: Int = -1
+    var accessTokenRaw: String = ""
+    var refreshTokenRaw: String = ""
+    var phone: String = ""
+    var alias: String = ""
+
+    var displayName: String {
+        if !alias.isEmpty { return alias }
+        if !phone.isEmpty { return phone }
+        if !nickname.isEmpty { return nickname }
+        if !email.isEmpty { return email }
+        if !uid.isEmpty { return "WB · " + String(uid.prefix(8)) }
+        if !accessToken.isEmpty { return "WB · " + String(accessToken.suffix(6)) }
+        return "WorkBuddy 账号"
+    }
+
+    func toDict() -> JSONDict {
+        JObject()
+            .put("id", id)
+            .put("uid", uid).put("nickname", nickname).put("email", email)
+            .put("enterpriseId", enterpriseId)
+            .put("accessToken", SecretBox.encryptKeep(accessToken, accessTokenRaw))
+            .put("refreshToken", SecretBox.encryptKeep(refreshToken, refreshTokenRaw))
+            .put("domain", domain).put("variant", variant)
+            .put("expiresAt", expiresAt).put("createdAt", createdAt)
+            .put("lastStatus", lastStatus).put("lastMessage", lastMessage)
+            .put("lastCheckAt", lastCheckAt)
+            .put("totalPoints", totalPoints).put("streakDays", streakDays)
+            .put("usedPoints", usedPoints)
+            .put("phone", phone).put("alias", alias)
+            .asDict
+    }
+
+    static func fromDict(_ o: JSONDict) -> WbAccount {
+        let atRaw = JSONKit.str(o["accessToken"])
+        let rtRaw = JSONKit.str(o["refreshToken"])
+        let at = SecretBox.decryptOrEmpty(atRaw)
+        let rt = SecretBox.decryptOrEmpty(rtRaw)
+        var a = WbAccount(
+            id: JSONKit.str(o["id"]),
+            uid: JSONKit.str(o["uid"]),
+            nickname: JSONKit.str(o["nickname"]),
+            email: JSONKit.str(o["email"]),
+            enterpriseId: JSONKit.str(o["enterpriseId"]),
+            accessToken: at, refreshToken: rt,
+            domain: JSONKit.str(o["domain"]),
+            variant: JSONKit.str(o["variant"], "cn"),
+            expiresAt: JSONKit.int64(o["expiresAt"]),
+            createdAt: JSONKit.int64(o["createdAt"]),
+            lastStatus: JSONKit.str(o["lastStatus"]),
+            lastMessage: JSONKit.str(o["lastMessage"]),
+            lastCheckAt: JSONKit.int64(o["lastCheckAt"]),
+            totalPoints: JSONKit.int(o["totalPoints"], -1),
+            streakDays: JSONKit.int(o["streakDays"], -1),
+            usedPoints: JSONKit.int(o["usedPoints"], -1),
+            accessTokenRaw: atRaw, refreshTokenRaw: rtRaw,
+            phone: JSONKit.str(o["phone"]),
+            alias: JSONKit.str(o["alias"]))
+        if a.id.isEmpty { a.id = AccountIds.stable(a.uid, at) }
+        return a
+    }
+
+    /// 同一个人判据(与 Kotlin WbAccountStore.upsert 一致):uid 相同,或 accessToken 相同
+    static func same(_ a: WbAccount, _ b: WbAccount) -> Bool {
+        (!a.uid.isEmpty && a.uid == b.uid) ||
+        (!a.accessToken.isEmpty && a.accessToken == b.accessToken)
+    }
+}
+
+enum WbAccountStore {
+    private static let PREF = "wb_accounts"
+    private static let VER = 2
+
+    static func all() -> [WbAccount] {
+        // 口径升级作废旧缓存(Kotlin 侧 __ver 同理)
+        if SHKV.getInt(PREF, "__ver", 0) != VER {
+            SHKV.setInt(PREF, "__ver", VER)
+            return []
+        }
+        return AccountListStore.rawList(PREF).map { WbAccount.fromDict($0) }
+    }
+
+    static func save(_ list: [WbAccount]) {
+        AccountListStore.saveList(PREF, list.map { $0.toDict() })
+        SHKV.setInt(PREF, "__ver", VER)
+    }
+
+    @discardableResult
+    static func upsert(_ acc: WbAccount) -> WbAccount {
+        var list = all()
+        if let idx = list.firstIndex(where: { WbAccount.same($0, acc) }) {
+            let old = list[idx]
+            var merged = acc
+            merged.id = old.id
+            if merged.accessToken.isEmpty { merged.accessToken = old.accessToken; merged.accessTokenRaw = old.accessTokenRaw }
+            if merged.refreshToken.isEmpty { merged.refreshToken = old.refreshToken; merged.refreshTokenRaw = old.refreshTokenRaw }
+            if merged.uid.isEmpty { merged.uid = old.uid }
+            if merged.nickname.isEmpty { merged.nickname = old.nickname }
+            if merged.email.isEmpty { merged.email = old.email }
+            if merged.enterpriseId.isEmpty { merged.enterpriseId = old.enterpriseId }
+            if merged.domain.isEmpty { merged.domain = old.domain }
+            if merged.phone.isEmpty { merged.phone = old.phone }
+            if merged.alias.isEmpty { merged.alias = old.alias }
+            merged.createdAt = old.createdAt == 0 ? acc.createdAt : old.createdAt
+            list[idx] = merged
+            save(list)
+            return merged
+        }
+        var fresh = acc
+        if fresh.createdAt == 0 { fresh.createdAt = Int64(Date().timeIntervalSince1970 * 1000) }
+        list.append(fresh)
+        save(list)
+        return fresh
+    }
+
+    static func update(_ acc: WbAccount) {
+        var list = all()
+        if let idx = list.firstIndex(where: { $0.id == acc.id }) {
+            list[idx] = acc
+            save(list)
+        }
+    }
+
+    static func remove(_ id: String) {
+        save(all().filter { $0.id != id })
+    }
+
+    /// 成长中心「账号切换」:当前选中 id(空串 = 未选,主账号优先)
+    static func currentId() -> String {
+        SHKV.getString(PREF, "current_id", "")
+    }
+
+    static func setCurrent(_ id: String) {
+        SHKV.setString(PREF, "current_id", id)
+    }
+}
+
+// MARK: - Core/Notify.swift
+
+// MARK: - 推送通知(移植自 Android Notify.kt,本地模式实装)
+//
+// 支持 7 个渠道,按 webhook 的 host 自动适配 payload —— 用户只需要粘一条地址:
+//   · 企业微信群机器人   qyapi.weixin.qq.com   {"msgtype":"text","text":{"content":..}}
+//   · 钉钉群机器人       oapi.dingtalk.com    同上;开了加签时拼 timestamp+sign
+//   · 飞书群机器人       open.feishu.cn       {"msg_type":"text","content":{"text":..}}
+//   · PushPlus           pushplus.plus/one    {"token","title","content","template":"html"}
+//   · Server酱           sctapi.ftqq.com      form: title + desp(markdown)
+//   · Bark(iOS)         api.day.app          {"device_key","title","body","group"}
+//   · WxPusher(微信)    wxpusher.zjiecode.com {"appToken","content","uids",..}
+//   · 通用 / 自建        其它                 {"title","text","content","ts"}
+//
+// 配置落在存储键 "signhub_notify"(SHKV → UserDefaults):
+//   enabled / kind / url / secret(Bark 的 key 也可填 url;WxPusher 的 UID 填 secret)
+
+enum Notify {
+
+    private static let PREF = "signhub_notify"
+
+    static let KINDS: [(String, String)] = [
+        ("wecom", "企业微信群机器人"),
+        ("dingtalk", "钉钉群机器人"),
+        ("feishu", "飞书群机器人"),
+        ("pushplus", "PushPlus（推个人微信）"),
+        ("serverchan", "Server酱（推个人微信）"),
+        ("bark", "Bark（推 iOS）"),
+        ("wxpusher", "WxPusher（推微信）"),
+        ("generic", "通用 / 自建"),
+    ]
+
+    struct Cfg {
+        var enabled: Bool = false
+        var kind: String = "wecom"
+        var url: String = ""
+        /// secret 是钉钉加签密钥 / PushPlus token / Bark key 一类「能直接发消息」的凭据,
+        /// 过 SecretBox 加密落盘;老明文 decrypt 原样返回,下次 save 自动转密文。
+        var secret: String = ""
+        /// secret 解密失败(密钥被清)。N6(BUGS-v2.1):为真时 save 不覆盖原密文,
+        /// 否则「解不开 → 空串 → 保存 → 覆盖」会把密钥永久抹掉,且用户无从察觉。
+        var secretLost: Bool = false
+    }
+
+    // ── 存取 ──
+
+    static func load() -> Cfg {
+        let rawSecret = SHKV.getString(PREF, "secret", "")
+        let dec = SecretBox.decrypt(rawSecret)
+        // decrypt 失败返回哨兵;这里要额外记下「解不开」这件事,
+        // 好让 save() 拒绝覆盖原密文(N6)。
+        let lost = dec == SecretBox.DECRYPT_FAILED
+        return Cfg(
+            enabled: SHKV.getBool(PREF, "enabled", false),
+            kind: SHKV.getString(PREF, "kind", "wecom"),
+            url: SHKV.getString(PREF, "url", ""),
+            secret: lost ? "" : dec,
+            secretLost: lost)
+    }
+
+    static func save(_ c: Cfg) {
