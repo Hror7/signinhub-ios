@@ -54,7 +54,7 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
-            clean build 2>&1 | tee build.log | tail -100
+            clean build 2>&1 | tee build.log | grep -E "error:|BUILD" | head -100
 
       - name: Package unsigned IPA
         run: |
