@@ -602,7 +602,6 @@ struct AppSettings {
     /// 凭据解密失败(密钥被清/换机还原/密文损坏)。保存时必须拒绝空值覆盖。
     var credsLost: Bool = false
 
-    init() {}
 }
 
 enum SettingsStore {
