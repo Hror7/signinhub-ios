@@ -1,87 +1,77 @@
-name: Build IPA (unsigned, TrollStore)
+name: build-ipa-zcode
 
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
+    branches: [ zcode-port ]
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Generate app icons (PNGs are not stored in git)
+      - name: Reassemble split files and PNG assets
         run: |
+          cat Sources/Core.swift.part1 Sources/Core.swift.part2 > Sources/Core.swift
+          cat Sources/LocalApi.swift.part1 Sources/LocalApi.swift.part2 > Sources/LocalApi.swift
+          cat Resources/Web/static/app.js.part1 Resources/Web/static/app.js.part2 Resources/Web/static/app.js.part3 > Resources/Web/static/app.js
+          cat Resources/Web/static/app.css.part1 Resources/Web/static/app.css.part2 > Resources/Web/static/app.css
+          cat assets-png.b64.part0 assets-png.b64.part1 assets-png.b64.part2 assets-png.b64.part3 assets-png.b64.part4 assets-png.b64.part5 assets-png.b64.part6 assets-png.b64.part7 > assets-png.b64
           python3 - <<'PYEOF'
-          import zlib, struct, os
-          def chunk(tag, data):
-              c = struct.pack('>I', len(data)) + tag + data
-              return c + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
-          def png(path, size):
-              # orange background with a white check mark, RGB no alpha
-              raw = bytearray()
-              for y in range(size):
-                  raw.append(0)
-                  for x in range(size):
-                      u, v = x / size, y / size
-                      # check mark: two strokes
-                      on = False
-                      if 0.22 < u < 0.45 and abs(v - (0.62 - (u - 0.22) * 0.9)) < 0.07:
-                          on = True
-                      if 0.42 < u < 0.80 and abs(v - (0.42 - (u - 0.42) * 0.75)) < 0.07:
-                          on = True
-                      if on:
-                          raw += bytes((255, 255, 255))
-                      else:
-                          raw += bytes((245, 124, 0))
-              data = (b'\x89PNG\r\n\x1a\n'
-                      + chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 2, 0, 0, 0))
-                      + chunk(b'IDAT', zlib.compress(bytes(raw), 9))
-                      + chunk(b'IEND', b''))
-              with open(path, 'wb') as f:
-                  f.write(data)
-          base = 'SigninHubiOS/Assets.xcassets/AppIcon.appiconset'
-          os.makedirs(base, exist_ok=True)
-          for name, size in [('icon-20@2x.png',40),('icon-20@3x.png',60),
-                             ('icon-29@2x.png',58),('icon-29@3x.png',87),
-                             ('icon-40@2x.png',80),('icon-40@3x.png',120),
-                             ('icon-60@2x.png',120),('icon-60@3x.png',180),
-                             ('icon-1024.png',1024)]:
-              png(os.path.join(base, name), size)
-              print('generated', name, size)
+          import pathlib, base64
+          for line in pathlib.Path('assets-png.b64').read_text().splitlines():
+              if not line.strip():
+                  continue
+              path, b64 = line.split('\t', 1)
+              out = pathlib.Path(path)
+              out.parent.mkdir(parents=True, exist_ok=True)
+              out.write_bytes(base64.b64decode(b64))
+              print('restored', out)
           PYEOF
+          rm -f Sources/*.part* Resources/Web/static/*.part* assets-png.b64*
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
 
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - name: Build Release (no code signing)
+      - name: Build (unsigned)
         run: |
-          xcodebuild \
-            -project SigninHubiOS.xcodeproj \
-            -target SigninHubiOS \
-            -configuration Release \
+          set -o pipefail
+          xcodebuild -project SigninHub.xcodeproj \
+            -scheme SigninHub \
             -sdk iphoneos \
-                    CODE_SIGNING_ALLOWED=NO \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            DEVELOPMENT_TEAM="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            clean build 2>&1 | tee build.log | tail -100
 
       - name: Package unsigned IPA
         run: |
-          APP=$(find build -maxdepth 3 -name "*.app" | head -1)
-          echo "App: $APP"
+          APP=build/Release-iphoneos/SigninHub.app
+          if [ ! -d "$APP" ]; then APP=$(find build -name "SigninHub.app" -type d | head -1); fi
+          echo "App bundle: $APP"
           test -n "$APP"
-          rm -rf Payload SigninHub.ipa
-          mkdir Payload
+          rm -rf Payload SigninHub-unsigned.ipa
+          mkdir -p Payload
           cp -R "$APP" Payload/
-          zip -qry SigninHub.ipa Payload
-          ls -lh SigninHub.ipa
-          unzip -l SigninHub.ipa | head -40
+          zip -qry SigninHub-unsigned.ipa Payload
+          ls -lh SigninHub-unsigned.ipa
+          unzip -l SigninHub-unsigned.ipa | head -30
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SigninHub-ipa
-          path: SigninHub.ipa
-          if-no-files-found: error
+          name: SigninHub-zcode-ipa
+          path: SigninHub-unsigned.ipa
+          retention-days: 90
