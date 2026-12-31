@@ -1,6 +1,8 @@
+.DS_Store
+xcuserdata/
 build/
 DerivedData/
 *.ipa
 Payload/
-xcuserdata/
-.DS_Store
+.xcode.env
+*.xcuserstate
