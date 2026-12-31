@@ -1006,8 +1006,9 @@ final class LocalApi {
             var total = -1
             if !s.wbToken.isEmpty {
                 let a = WbAccount(
-                    id: HistoryStore.DEFAULT_ACCOUNT, uid: s.wbUid, accessToken: s.wbToken,
-                    domain: s.wbDomain, enterpriseId: s.wbEnterpriseId,
+                    id: HistoryStore.DEFAULT_ACCOUNT, uid: s.wbUid,
+                    enterpriseId: s.wbEnterpriseId, accessToken: s.wbToken,
+                    domain: s.wbDomain,
                     variant: s.wbGlobal ? "ai" : "cn")
                 total = await WbApi.fetchTotal(a)
             }
