@@ -1,0 +1,32 @@
+name: SigninHub
+options:
+  bundleIdPrefix: com.signhub
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    # 免签名构建:任何人都能用 xcodebuild 打出未签名 IPA,
+    # 之后用 Sideloadly / AltStore / TrollStore 或自有证书签名安装。
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+    ENABLE_BITCODE: "NO"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    GENERATE_INFOPLIST_FILE: "NO"
+targets:
+  SigninHub:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+        excludes:
+          - "Info.plist"
+      - path: Resources/Web
+        type: folder
+        buildPhase: resources
+    info:
+      path: Sources/Info.plist
