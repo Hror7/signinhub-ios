@@ -767,7 +767,7 @@ final class HistoryStore {
         var time: String      // created_at,"yyyy-MM-dd HH:mm:ss"
         var totalPoints: Int = -1
         var streakDays: Int = -1
-        var accountKey: String = DEFAULT_ACCOUNT
+        var accountKey: String = HistoryStore.DEFAULT_ACCOUNT
         var usedPoints: Int = -1
     }
 
@@ -803,7 +803,7 @@ final class HistoryStore {
                 time: JSONKit.str(o["created_at"]),
                 totalPoints: JSONKit.int(o["total_points"], -1),
                 streakDays: JSONKit.int(o["streak_days"], -1),
-                accountKey: JSONKit.str(o["account_key"], DEFAULT_ACCOUNT),
+                accountKey: JSONKit.str(o["account_key"], HistoryStore.DEFAULT_ACCOUNT),
                 usedPoints: JSONKit.int(o["used_points"], -1))
             out.append(r)
             maxId = max(maxId, r.id)
@@ -848,9 +848,9 @@ final class HistoryStore {
 
     /// 写入/覆盖当天某个账号的记录。同 (provider, day, account_key) 已成功时,
     /// 后续的 fail 只合并数字,不改 status/message(用户 m24705)。
-    func upsert(_ day: String, _ r: CheckinResult, accountKey: String = DEFAULT_ACCOUNT) {
+    func upsert(_ day: String, _ r: CheckinResult, accountKey: String = HistoryStore.DEFAULT_ACCOUNT) {
         lock.lock(); defer { lock.unlock() }
-        let key = accountKey.isEmpty ? DEFAULT_ACCOUNT : accountKey
+        let key = accountKey.isEmpty ? HistoryStore.DEFAULT_ACCOUNT : accountKey
         let idx = recs.firstIndex { $0.day == day && $0.provider == r.provider && $0.accountKey == key }
         if let idx = idx {
             let prev = recs[idx]
@@ -883,7 +883,7 @@ final class HistoryStore {
                       accountKey: String? = nil, used: Int = -1) -> Bool {
         if total < 0 && streak < 0 && used < 0 { return false }
         lock.lock(); defer { lock.unlock() }
-        let key = accountKey ?? DEFAULT_ACCOUNT
+        let key = accountKey ?? HistoryStore.DEFAULT_ACCOUNT
         var updated = false
         for i in recs.indices {
             let r = recs[i]
@@ -903,7 +903,7 @@ final class HistoryStore {
                         time: now(),
                         totalPoints: total >= 0 ? total : -1,
                         streakDays: streak >= 0 ? streak : -1,
-                        accountKey: accountKey ?? DEFAULT_ACCOUNT,
+                        accountKey: accountKey ?? HistoryStore.DEFAULT_ACCOUNT,
                         usedPoints: used >= 0 ? used : -1))
         nextId += 1
         persist()
@@ -912,7 +912,7 @@ final class HistoryStore {
 
     /// 删掉某天某 provider 某账号的记录(重置凭据时用,只删主账号那一条)。
     @discardableResult
-    func deleteAccount(_ day: String, _ provider: String, accountKey: String = DEFAULT_ACCOUNT) -> Int {
+    func deleteAccount(_ day: String, _ provider: String, accountKey: String = HistoryStore.DEFAULT_ACCOUNT) -> Int {
         lock.lock(); defer { lock.unlock() }
         let before = recs.count
         recs.removeAll { $0.day == day && $0.provider == provider && $0.accountKey == accountKey }
@@ -962,7 +962,7 @@ final class HistoryStore {
 
     /// 当天该账号是否已签过 —— 签过就把那条原记录包成 CheckinResult 返回。
     /// 只认 success/already;fail 不算签过(用户点重试必须能重打)。
-    func doneResult(_ day: String, _ provider: String, accountKey: String = DEFAULT_ACCOUNT) -> CheckinResult? {
+    func doneResult(_ day: String, _ provider: String, _ accountKey: String = HistoryStore.DEFAULT_ACCOUNT) -> CheckinResult? {
         let rec = recordsOfProvider(day, provider).first { $0.accountKey == accountKey }
         guard let rec = rec, rec.status == "success" || rec.status == "already" else { return nil }
         return CheckinResult(provider: rec.provider, status: rec.status, message: rec.message,
@@ -1225,7 +1225,7 @@ enum SHKV {
     }
 
     static func getString(_ store: String, _ key: String, _ def: String = "") -> String {
-        u(store).stringForKey(prefixed(store, key)) ?? def
+        u(store).string(forKey: prefixed(store, key)) ?? def
     }
 
     static func setString(_ store: String, _ key: String, _ v: String) {

@@ -99,7 +99,7 @@ actor BridgeExecutor {
 // MARK: 桥
 
 final class SignHubBridge: NSObject, WKScriptMessageHandler {
-    weak var shell: WebShell?
+    weak var shell: WebShellModel?
     private let exec = BridgeExecutor()
 
     func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -119,17 +119,17 @@ final class SignHubBridge: NSObject, WKScriptMessageHandler {
                 shell.resolve(id, text)
             }
         case "login":
-            shell?.openLogin(JSONKit.str(body["provider"]))
+            Task { @MainActor in shell?.openLogin(JSONKit.str(body["provider"])) }
         case "accounts":
-            shell?.openAccounts()
+            Task { @MainActor in shell?.openAccounts() }
         case "multi":
-            shell?.openMultiAccounts(JSONKit.str(body["provider"], "traesolo"))
+            Task { @MainActor in shell?.openMultiAccounts(JSONKit.str(body["provider"], "traesolo")) }
         case "runAutoNow":
-            shell?.runAutoNow()
+            Task { @MainActor in shell?.runAutoNow() }
         case "battery":
-            shell?.batteryHint()
+            Task { @MainActor in shell?.batteryHint() }
         case "toast":
-            shell?.toast(JSONKit.str(body["msg"]))
+            Task { @MainActor in shell?.toast(JSONKit.str(body["msg"])) }
         case "bars":
             // 主题切换的深浅图标;iOS 上状态栏跟随系统,无需处理
             break
@@ -536,8 +536,8 @@ struct WebViewRepresentable: UIViewRepresentable {
         context.coordinator.model = model
 
         // 加载 bundle 里的 PWA(Resources/Web 是目录引用)
-        if let webDir = Bundle.main.url(forResource: "Web", withExtension: nil),
-           let index = webDir.appendingPathComponent("index.html") {
+        if let webDir = Bundle.main.url(forResource: "Web", withExtension: nil) {
+            let index = webDir.appendingPathComponent("index.html")
             web.loadFileURL(index, allowingReadAccessTo: webDir)
         }
         return web
@@ -558,7 +558,7 @@ struct WebViewRepresentable: UIViewRepresentable {
         /// (对齐 Android shouldOverrideUrlLoading —— 桥安全前提)。
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            if navigationAction.navigationType == .backForwardListReshowed {
+            if navigationAction.navigationType == .backForward {
                 decisionHandler(.allow); return
             }
             guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
