@@ -1,0 +1,1839 @@
+/* ============================================================
+   签到中心 · 交互逻辑
+   6 个精致交互 + 真签到配置 + 口令 + 记录增强 + 错误/空态
+   ============================================================ */
+(function () {
+  "use strict";
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  /**
+   * 安全的事件绑定。
+   *
+   * 为什么要这个包装：整份 app.js 的初始化是「顶层顺序执行」的，任何一处
+   * `$("#someId").addEventListener(...)` 拿到 null 就会抛 TypeError，
+   * 而这个异常会中断后面所有的初始化（包括 window.__signhub 的导出），
+   * 结果就是整页只剩空壳 —— 之前 smoke.html 少一个 #schedJitter 就整页白屏。
+   * 换成 on() 之后，缺元素只是那一个按钮不响应，其余功能照常可用。
+   */
+  const on = (sel, ev, fn, r = document) => {
+    const el = r.querySelector(sel);
+    if (el) el.addEventListener(ev, fn);
+    else if (window.__signhubErr === "") window.__signhubErr = "warn: 缺少元素 " + sel;
+    return el;
+  };
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  // 只有显式 #noanim 才关动画；不再跟随系统 prefers-reduced-motion，
+  // 否则 Windows「关闭动画效果 / RDP / 虚拟机」会让本机控制台整页无过渡。
+  const NOANIM = location.hash.includes("noanim");
+  if (NOANIM) document.documentElement.classList.add("noanim");
+
+  /* 全局错误捕获：任何未捕获异常都写进 title + 页面顶部，避免「静默闪退」 */
+  window.__signhubErr = "";
+  function reportErr(kind, msg) {
+    const text = kind + ": " + msg;
+    window.__signhubErr = (window.__signhubErr ? window.__signhubErr + " | " : "") + text;
+    try { document.title = "ERR " + window.__signhubErr.slice(0, 300); } catch (_) {}
+    const box = document.getElementById("fatalError");
+    if (box) { box.hidden = false; box.textContent = text; }
+  }
+  window.addEventListener("error", (e) => reportErr("error", (e.message || "unknown") + " @ " + (e.filename || "").split("/").pop() + ":" + (e.lineno || 0)));
+  window.addEventListener("unhandledrejection", (e) => {
+    const r = e.reason;
+    reportErr("rejection", (r && (r.message || r)) + "");
+  });
+
+  // 豆包于 V2.25 下线（2026-11-20 服务端 710010702 风控封禁），V2.66 重新接入：
+  // 实测签到接口并没有封死（七种调用方式都只回 710012001 登录已过期），
+  // 所以改成「整串 Cookie 直连」——不需要 a_bogus 签名，也不需要 WebView。
+  // V2.68 起补齐 LOGO（官方 lf-flow-web-cdn 的 logo.png 300×300 缩放而来）。
+  // V2.75 起**搁置隐藏**（DoubaoWebCheckin.ENABLED=false）：手机端 LocalApi 不再返回
+  // providers.doubao / status.providers[doubao]，下面的 knownKeys 过滤后自动不画这张卡，
+  // 记录页的筛选 chip 也已从 index.html 删除。这里的 LABELS/LOGOS/EMOJI 条目刻意保留，
+  // 将来改回 true 就能立刻恢复，不用再补一遍。
+  const LABELS = {
+    workbuddy: "WorkBuddy",
+    traesolo: "Trae Solo",
+    qoder: "Qoder CN",
+    minimax: "MiniMax Code",
+    huawei: "华为码道",
+    doubao: "豆包",
+    zhipu: "智谱清言",
+    qianfan: "百度千帆",
+  };
+  /* 真实 LOGO（从本机 App 资源提取，见 backend/web/static/logos/） */
+  const LOGOS = {
+    workbuddy: "/static/logos/workbuddy-128.png",
+    traesolo: "/static/logos/traesolo-128.png",
+    qoder: "/static/logos/qoder-128.png",
+    minimax: "/static/logos/minimax-128.png",
+    huawei: "/static/logos/huawei-128.png",
+    doubao: "/static/logos/doubao-128.png",
+    zhipu: "/static/logos/zhipu-128.png",
+    qianfan: "/static/logos/qianfan-128.png",
+  };
+  const LOGO_2X = {
+    workbuddy: "/static/logos/workbuddy-256.png",
+    traesolo: "/static/logos/traesolo-256.png",
+    qoder: "/static/logos/qoder-256.png",
+    minimax: "/static/logos/minimax-256.png",
+    huawei: "/static/logos/huawei-256.png",
+    doubao: "/static/logos/doubao-256.png",
+    zhipu: "/static/logos/zhipu-256.png",
+    qianfan: "/static/logos/qianfan-256.png",
+  };
+  const EMOJI = {
+    workbuddy: "🧩", traesolo: "🚀", qoder: "🅠", minimax: "◈", huawei: "☁", doubao: "🫘",
+    zhipu: "✦", qianfan: "🅑",
+  };
+  function hasLogo(key) { return !!LOGOS[key]; }
+  function iconHTML(key) {
+    if (LOGOS[key]) {
+      return `<img src="${LOGOS[key]}" srcset="${LOGOS[key]} 1x, ${LOGO_2X[key]} 2x" alt="${LABELS[key] || key}" decoding="async" />`;
+    }
+    return EMOJI[key] || "◉";
+  }
+  const STATUS_CN = { success: "已签到", already: "已签到", fail: "失败", idle: "待签" };
+
+  /* ---------------- 可配置 API 基址 ---------------- */
+  let BASE = (localStorage.getItem("signhub_base") || "").trim();
+  function baseUrl() {
+    if (!BASE) return location.origin;
+    return BASE.replace(/\/+$/, "");
+  }
+  /* M1（BUGS-v2.61）：口令不再写 localStorage。
+     localStorage 是「同源、永久、任何脚本都能读」的存储 —— 后端一旦被 XSS 或
+     局域网内被仿站页面劫持，令牌会跟着浏览器一直留在盘上（关掉浏览器也不消失，
+     共享电脑上更是直接泄露）。改成 sessionStorage：只活在当前标签页，关掉即失效。
+     旧版本存在 localStorage 里的值读一次后立刻删除，完成迁移。 */
+  let TOKEN = "";
+  try {
+    TOKEN = (sessionStorage.getItem("signhub_token") || "").trim();
+    if (!TOKEN) {
+      const legacy = (localStorage.getItem("signhub_token") || "").trim();
+      if (legacy) {
+        TOKEN = legacy;
+        sessionStorage.setItem("signhub_token", legacy);
+      }
+    }
+    localStorage.removeItem("signhub_token");
+  } catch (_) { TOKEN = ""; }
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign({}, opts.headers);
+    if (TOKEN) headers["X-API-Token"] = TOKEN;
+    if (opts.body) headers["Content-Type"] = "application/json";
+    // 超时兜底：没有它的话后端卡住（上游无响应 / 死锁）时 fetch 永不 settle，
+    // 「一键签到」按钮会一直停在「正在签到…」，用户只能杀进程。
+    // 签到类接口要打上游，给足 90 秒；其余 25 秒足够（本机接口都是毫秒级）。
+    const ms = opts.timeout != null ? opts.timeout : (/\/api\/(checkin|test|refresh_totals|growth)/.test(path) ? 90000 : 25000);
+    const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => { try { ctl.abort(); } catch (_) {} }, ms) : 0;
+    let r;
+    try {
+      r = await fetch(baseUrl() + path, Object.assign({}, opts, { headers, signal: ctl ? ctl.signal : undefined }));
+    } catch (e) {
+      if (e && (e.name === "AbortError" || /abort/i.test(String(e.message || "")))) {
+        const err = new Error("请求超时（" + Math.round(ms / 1000) + " 秒无响应）");
+        err.status = 0;
+        throw err;
+      }
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(data.error || ("HTTP " + r.status));
+      err.status = r.status;
+      throw err;
+    }
+    return data;
+  }
+
+  const state = { status: null, config: null, stats: null, logFilter: "", wheelHour: null, wheelMin: null, wheelLocked: true, lastTest: {}, growthLoaded: false, heat: null, stackOpen: {}, readySnapshot: null, autoRefreshing: false, wbAccounts: null, wbAccountsErr: "" };
+
+  /* 凭据「从无到有」的检测（用户 m13271：登录新 agent 后自动刷新一次余额）。
+     用前后快照对比，而不是每次 loadAll 都刷 —— 25 秒轮询每轮打一次上游太重。
+     readySnapshot === null 表示还没建立基线（首次加载），此时不触发：
+     首装本来就没有数字可刷，先让占位卡出来就行。
+
+     两种「从无到有」都要算：
+       ① ready 由 false 变 true（第一次给某家配凭据）；
+       ② 同一家的账号数变多（已有 1 个号，又加了第 2 个）——
+          ready 一直是 true，只看 ready 会漏掉「加第二个号」这种最常见的情况。 */
+  function readyMap(list) {
+    const m = {};
+    (list || []).forEach((p) => {
+      if (!p || !p.key) return;
+      const accts = Array.isArray(p.accounts) ? p.accounts.length : 0;
+      // portal_ok 是华为专有的「会话是否可用（= 余额能否读）」：
+      // 它从 false 变 true 时 ready 早就是 true 了，只看 ready 会漏掉
+      // 「积分从读不到变成读得到」这一次刷新（m21086）。
+      m[p.key] = { ready: p.ready === true, n: accts, portal: p.portal_ok !== false };
+    });
+    return m;
+  }
+  function readyGained() {
+    const prev = state.readySnapshot;
+    const now = readyMap(state.status && state.status.providers);
+    const gained = [];
+    if (prev) {
+      Object.keys(now).forEach((k) => {
+        const a = prev[k];
+        const b = now[k];
+        if (!b || !b.ready) return;
+        if (!a || a.ready === false || b.n > (a.n || 0)) gained.push(k);
+        // 华为：门户 cookie 从「没有」变「有」= 积分刚变得可读，值得刷一次
+        else if (a.portal === false && b.portal === true) gained.push(k);
+      });
+    }
+    state.readySnapshot = now;
+    return gained;
+  }
+
+  /* ---------------- 版本号 ---------------- */
+  // /api/ping 是唯一不需要口令的接口，且 APK 本地模式由 LocalApi 注入 BuildConfig 版本。
+  // 显示成「版本 1.37（37）· 安卓本地」或「版本 1.37 · 电脑端」，用来确认装/连的是哪一版。
+  async function renderVersion() {
+    const el = $("#verLine");
+    if (!el) return;
+    try {
+      const p = await api("/api/ping");
+      const v = p.appVersion || p.version || "?";
+      const code = p.versionCode ? "（" + p.versionCode + "）" : "";
+      el.textContent = "版本 " + v + code + " · " + (p.local ? "安卓本地" : "电脑端");
+    } catch (e) {
+      el.textContent = "版本 —（无法读取 /api/ping）";
+    }
+  }
+
+  /* ---------------- toast ----------------
+     用户 m13478：所有提示信息统一放到「下拉后余额显示」的那块顶部区域（和 #ptr 同一个坐标），
+     并且弹出/消失都要过渡：
+       弹出 —— 从中间向左右两边扩散 + 由模糊转清晰；
+       消失 —— 整体文字雾化，像烟一样从字体上方散掉。
+     动画全部写在 app.css 的 @keyframes hintIn / hintOut 里（GPU 友好的 transform+filter），
+     这里只负责「重启动画」和「入场/退场两段计时」。 */
+  function hideHint() {
+    const box = $("#hint");
+    if (!box) return;
+    clearTimeout(hintTimer);
+    clearTimeout(hintOutTimer);
+    box.classList.remove("show", "out", "busy", "ok", "fail");
+  }
+  // 提示条与下拉指示器共用同一块顶部坐标：谁出现谁就把对方收掉
+  function hidePtr() {
+    const p = $("#ptr");
+    if (!p) return;
+    p.classList.remove("armed", "busy", "ok", "fail", "dragging");
+    p.style.setProperty("--ptr-o", "0");
+    p.style.setProperty("--ptr-y", "0px");
+  }
+  let hintTimer = 0;
+  let hintOutTimer = 0;
+  // 58 处 toast() 调用不可能逐个改签名 —— 没显式给 kind 时按文案推断语义色。
+  // 只影响配色，不影响动画；推错了最多是颜色不搭，不会丢信息。
+  function guessKind(msg) {
+    const s = String(msg || "");
+    if (/(失败|错误|无效|超时|不可用|异常|拒绝|丢失|过期|断开|未连接|无法)/.test(s)) return "fail";
+    if (/(已更新|已保存|已设置|已添加|已删除|已完成|已复制|成功|完成|已清除|已签到)/.test(s)) return "ok";
+    if (/(正在|中…|中\.\.\.)/.test(s)) return "busy";
+    return "";
+  }
+  // kind: "" | "busy" | "ok" | "fail" —— 只影响配色，不影响动画
+  function toast(msg, ms = 2400, kind) {
+    const box = $("#hint");
+    const txt = $("#hintText");
+    // 老缓存页面里没有 #hint 时回落到旧 toast，避免提示彻底丢失
+    if (!box || !txt) {
+      const el = $("#toast");
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(hintTimer);
+      hintTimer = setTimeout(() => el.classList.remove("show"), ms);
+      return;
+    }
+    // 与下拉指示器抢同一个位置：先把它收掉，两层叠在一起会糊成一团
+    hidePtr();
+    txt.textContent = msg;
+    box.classList.remove("busy", "ok", "fail");
+    const k = kind === undefined ? guessKind(msg) : kind;
+    if (k) box.classList.add(k);
+    clearTimeout(hintTimer);
+    clearTimeout(hintOutTimer);
+    box.classList.remove("out");
+    if (NOANIM) {
+      box.classList.add("show");
+    } else {
+      // 连续两条提示必须重播入场动画：先摘 show 再强制回流，否则浏览器认为状态没变
+      box.classList.remove("show");
+      void txt.offsetWidth;
+      box.classList.add("show");
+    }
+    hintTimer = setTimeout(() => {
+      if (NOANIM) {
+        box.classList.remove("show", "out");
+        return;
+      }
+      box.classList.add("out");
+      hintOutTimer = setTimeout(() => box.classList.remove("show", "out"), 640);
+    }, Math.max(600, ms));
+  }
+  function escapeHtml(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  /* ============================================================
+     ② 进度联动
+     ============================================================ */
+  const RING_C = 2 * Math.PI * 52;
+  let ringShown = 0;
+  function setProgress(done, total) {
+    const pct = total ? done / total : 0;
+    $("#ringFg").style.strokeDashoffset = RING_C * (1 - pct);
+    animateNum($("#ringNum"), ringShown, Math.round(pct * 100));
+    ringShown = Math.round(pct * 100);
+    $("#ringCap").textContent = `${done} / ${total} 已签`;
+    $("#heroHint").textContent = pct >= 1
+      ? "今日全部完成，太棒了 🎉"
+      : (done > 0 ? "再签 " + (total - done) + " 个就满勤啦" : "连续签到可保持积分增长");
+  }
+  function animateNum(el, from, to) {
+    if (NOANIM) { el.textContent = to; return; }
+    const start = performance.now(), dur = 520;
+    (function step(now) {
+      const p = clamp((now - start) / dur, 0, 1);
+      const e = 1 - Math.pow(1 - p, 3);
+      el.textContent = Math.round(from + (to - from) * e);
+      if (p < 1) requestAnimationFrame(step);
+    })(performance.now());
+  }
+
+  /* ============================================================
+     ③ 叠卡服务
+     ============================================================ */
+  /* 服务卡副标题：统一成一句话，不再透出各家五花八门的 message
+     （「今日已签到 · 连续 23 天 · 今日 100 积分」「今日已领取（本期 100 Credits）」…）。
+     用户 m08182：签到完成统一「今日已签到」，未签到统一「请签到」。
+     只有两句 —— 「未配置」「已禁用」这类状态已经由名字后面的小徽章表达，
+     详细的 message / 积分 / 连签天数在「记录」页可查。 */
+  function svcSubText(p) {
+    const done = p.status === "success" || p.status === "already";
+    // 「没有签到活动」不是「已签到」：WorkBuddy 国际版账号上游根本没有签到活动
+    // （桌面客户端日志对国际版账号打印 `refreshStatus -> inactive {"hasData":false}`），
+    // 我们只能读余额。若副标题写「已签到」，用户会以为签到了却没拿到积分。
+    // 判据用 message 里的固定前缀，因为它来自 LocalCheckin.noActivityText()。
+    const msg = p.message || "";
+    if (msg.indexOf("没有签到活动") >= 0 || msg.indexOf("没有可领取的签到活动") >= 0) {
+      return "无签到活动 · 仅显示余额";
+    }
+    // 失败文案统一截到 ~20 字（完整原文仍在 title 上）。抽成函数是为了让
+    // Qoder 分支与通用 fail 分支不会各写一套，改一处漏一处（BUGS-v2.63-290 P2-2）。
+    const shortMsg = (s) => (s.length > 20 ? s.slice(0, 20) + "…" : s);
+    // Qoder 不是「签到」而是每日 10:00（UTC+8）刷新的积分活动（用户 m08264 第 ② 条）：
+    // 说「签到成功」会让人以为明天 0 点又能领，实际要等到 10:00。
+    // 但失败必须优先说原因：token 失效 / 9074 风控 / 活动没开 与「还没到 10 点」
+    // 在界面上长得一模一样，用户看不出要重新登录（BUGS-v2.63-290 P2 ②）。
+    if (p.key === "qoder") {
+      if (done) return "已领取 · 每日 10:00 刷新";
+      if (p.status === "fail" && msg) return shortMsg(msg);
+      return "每日 10:00 后可领";
+    }
+    // 失败必须把原因摆出来（用户 m05383）：以前 fail 和 idle 都写「未签到」，失败原因
+    // 只塞在 title 属性里，手机上要长按才看得到 —— 用户只看到「主账号签不上」，
+    // 完全无法自查（是 token 过期、还是 9074 风控、还是活动没开）。这里把 message
+    // 截到 ~20 字直接显示；完整原文仍在 title 里。
+    if (p.status === "fail" && msg) {
+      return shortMsg(msg);
+    }
+    // 用户 m14001：状态就用「已签到 / 未签到」两句直说，不要「今日已签到 / 请签到」
+    // 这种一边陈述一边祈使的混搭 —— 两句话法不一致，扫一眼分不出这是状态还是按钮。
+    return done ? "已签到" : "未签到";
+  }
+
+  function renderStack() {
+    const wrap = $("#stack");
+    // P2 N2（BUGS-v2.3）：/api/status 抛异常时 LocalApi 返回 {"error":…,"__http_status":500}，
+    // 没有 providers 字段 —— 直接 .forEach 会 TypeError，冒到 loadAll 的 catch 变成
+    // 「无法连接 … Cannot read properties of undefined (reading 'forEach')」，
+    // 真因（服务端 500）完全看不到。同文件其它两处本来就写了 (… || []) 兜底。
+    const providers = (state.status && state.status.providers) || [];
+    const html = [];
+    providers.forEach((p) => {
+      // 多账号（用户 m08264 第 ① 条）：/api/status 的 accounts 里一个账号一条，
+      // 主账号恒排第一 —— 堆叠时它就是头卡。只有一个账号时退化成单张卡，与以前一致。
+      const accts = (Array.isArray(p.accounts) && p.accounts.length) ? p.accounts : [null];
+      const multi = accts.length > 1;
+      // 叠着的牌可以点开（用户 m08549），展开后同组按平铺排，收起时叠回一摞。
+      // 用户 m18704：「签到后显示图片样式」—— 签到完成后 8 张卡全摊开成一长列，
+      // 一屏装不下、也看不出哪家签了哪家没签。所以展开状态改成**默认按签到状态决定**：
+      //   · 全部签完 → 叠成一摞（只露头卡，一眼看出这家做完了）
+      //   · 有没签的 → 摊开（要能看到是哪个账号没签）
+      // 用户手动点过的那组（state.stackOpen 里有显式值）优先，尊重手动操作；
+      // 「一键全部签到」完成后会清掉所有显式值，让状态重新接管。
+      const allDone = accts.every((a) => {
+        const s = a ? (a.status || "idle") : p.status;
+        return s === "success" || s === "already";
+      });
+      const unfolded = state.stackOpen[p.key] != null
+        ? !!state.stackOpen[p.key]
+        : !allDone;
+      accts.forEach((a, ai) => {
+        const st = a ? (a.status || "idle") : p.status;
+        const done = st === "success" || st === "already";
+        const disabled = !p.enabled;
+        const modeText = p.mode === "browser" ? "浏览器"
+        : (p.mode === "wb" || p.mode === "trae"
+           || p.mode === "qoder" || p.mode === "minimax"
+           || p.mode === "huawei" || p.mode === "doubao"
+           || p.mode === "zhipu" || p.mode === "qianfan" ? "直连" : "接口");
+        const badge = disabled
+          ? `<span class="svc-tag">已禁用</span>`
+          : (p.ready ? `<span class="svc-tag">${modeText}</span>`
+                      : `<span class="svc-tag" style="color:#ffcf5c;border-color:rgba(255,207,92,.5)">未配置</span>`);
+        // 账号徽章：多账号时统一显示「账号 1/2/3/4」，头卡也不例外（用户 m08666）。
+        // 用户 m16555 明确要求主页保持编号，不显示昵称/手机号 —— 手机号只出现在
+        // 「配置 → 多账号管理」里（那里是管理场景，需要一眼认出是哪个号；
+        // 主页是每天签到的场景，编号最短、扫视成本最低）。
+        const chip = multi
+          ? `<span class="svc-acct">账号 ${ai + 1}</span>`
+          : "";
+        // 单张卡用 provider 行本身，多张卡用账号行的数据（积分/状态各自独立）
+        const v = a ? {
+          key: p.key, label: p.label, enabled: p.enabled, mode: p.mode, ready: p.ready,
+          status: st,
+          message: a.message || "",
+          points: a.points == null ? "" : a.points,
+          total_points: a.total_points,
+        } : p;
+        // p.key / st 来自后端 provider 定义，正常是固定枚举值；但一旦有人改了
+        // config.json 里的 provider 名（或中间层被篡改），它们就会带着引号拼进
+        // 属性与 class 里 —— 统一过一遍 escapeHtml，代价为零。
+        html.push(`<div class="svc t-${escapeHtml(st === "already" ? "already" : st)}${multi && ai > 0 && !unfolded ? " piled" : ""}" data-key="${escapeHtml(p.key)}" data-acct="${a ? escapeHtml(a.account_key || "") : ""}" data-pile="${multi ? ai : 0}"${multi ? ` data-multi="1"` : ""}>
+        <div class="svc-ico${hasLogo(p.key) ? " has-logo" : ""}">${iconHTML(p.key)}</div>
+        <div class="svc-main">
+          <div class="svc-name"><span class="svc-label">${escapeHtml(p.label)}</span>${badge}</div>
+          <div class="svc-sub"${v.message ? ` title="${escapeHtml(v.message)}"` : ""}>${chip}<span class="svc-subtxt">${escapeHtml(svcSubText(v))}</span></div>
+        </div>
+        <div class="svc-right">
+          ${svcPointsHTML(v)}
+          ${disabled ? `<span class="svc-status s-idle">—</span>`
+            : (multi && ai > 0
+               // 后继账号卡不给按钮：签到是 provider 级的（一次把所有账号都签一遍），
+               // N 个按钮点哪个都一样，反而让人以为能单独签某一个。
+               ? `<span class="svc-status ${done ? "s-succ" : "s-idle"}">${done ? "✓" : "待签"}</span>`
+               : checkBtnHTML(done))}
+        </div>
+      </div>`);
+      });
+    });
+    wrap.innerHTML = html.join("");
+    $$(".ckbtn", wrap).forEach((btn) => {
+      // 签到进行中被轮询重绘时把 busy 补回去（BUGS-v2.63-290 P3-6）
+      if (busyKeys.has(btn.closest(".svc").dataset.key)) btn.classList.add("busy");
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        doCheckin(btn.closest(".svc"));
+      });
+    });
+    // 点叠着的牌 → 展开 / 收回（用户 m08549）。只绑一次，靠事件委托扛住重渲染。
+    if (!wrap.dataset.toggleBound) {
+      wrap.dataset.toggleBound = "1";
+      wrap.addEventListener("click", (e) => {
+        const svc = e.target.closest(".svc[data-multi]");
+        if (!svc) return;
+        if (e.target.closest(".ckbtn")) return;   // 签到按钮自己处理
+        toggleStack(svc.dataset.key);
+      });
+    }
+    // 卡片是绝对定位，渲染完按实际数量排一遍位置
+    stackLayout();
+  }
+
+  /* 卡片列表布局。单账号的卡一律平铺；同一服务有多个账号时默认叠成一摞，
+     点头卡可以展开（用户 m08549），展开后同组也按平铺排。
+     .svc 是 position:absolute，所以高度与位移仍要 JS 按实际卡片数算。 */
+  const STACK_H = 78, STACK_GAP = 8;
+  /* 多账号堆叠参数：每张后继卡下沉 PILE_STEP、左右各收 PILE_INSET，
+     形成「一叠牌」的观感；头卡（主账号）完整显示且层级最高。 */
+  const PILE_STEP = 16, PILE_INSET = 8;
+  /* 这一组该不该叠起来。与 renderStack 里算 unfolded 的逻辑必须完全一致，
+     否则 class 与 transform 会打架（一边说叠、一边按平铺排位置）。
+     用户手动点过（state.stackOpen 里有显式布尔值）就听用户的；
+     没点过则按签到状态：全签完 → 叠起来，还有没签的 → 摊开。 */
+  function groupPiled(key, items) {
+    if (items.length <= 1) return false;
+    const manual = state.stackOpen[key];
+    if (manual != null) return !manual;
+    return items.every((el) =>
+      el.classList.contains("t-success") || el.classList.contains("t-already"));
+  }
+  function stackLayout() {
+    const wrap = $("#stack");
+    if (!wrap) return;
+    const kids = Array.prototype.slice.call(wrap.children);
+    if (!kids.length) { wrap.style.height = "0px"; return; }
+    // 按 data-key 分组（同一服务多账号在 DOM 里连续，且主账号在前）
+    const groups = [];
+    kids.forEach((el) => {
+      const k = el.dataset.key || "";
+      let g = groups[groups.length - 1];
+      if (!g || g.key !== k) { g = { key: k, items: [] }; groups.push(g); }
+      g.items.push(el);
+    });
+    let y = 0;
+    groups.forEach((g) => {
+      const n = g.items.length;
+      const piled = groupPiled(g.key, g.items);   // 展开后不再叠
+      g.items.forEach((el, i) => {
+        el.classList.toggle("piled", piled && i > 0);
+        el.style.zIndex = String(1000 - i);          // 头卡最高，压住后面的
+        if (piled && i > 0) {
+          // 高度不缩 —— 缩了底边就和头卡齐平、被完全遮住，等于看不见第二张。
+          // 靠「下沉 i*PILE_STEP」把头卡下沿之外的一条边露出来，再左右各收 PILE_INSET
+          // 露出侧边，才有「一叠牌」的层次感。
+          el.style.transform = "translateY(" + (y + i * PILE_STEP) + "px)";
+          el.style.left = (i * PILE_INSET) + "px";
+          el.style.right = (i * PILE_INSET) + "px";
+        } else {
+          // 平铺：一张一行，行距 STACK_H + STACK_GAP
+          el.style.transform = "translateY(" + (y + i * (STACK_H + STACK_GAP)) + "px)";
+          el.style.left = "";
+          el.style.right = "";
+        }
+        el.style.height = "";
+      });
+      y += piled ? (n - 1) * PILE_STEP + STACK_H : n * (STACK_H + STACK_GAP) - STACK_GAP;
+      y += STACK_GAP;
+    });
+    wrap.style.height = Math.max(0, y - STACK_GAP) + "px";
+    wrap.style.marginTop = "0px";
+  }
+  /* 点叠着的牌 → 展开；再点 → 收回。整组一起动。
+     不重渲染 innerHTML（重渲染会让元素变成新节点、transform 过渡丢失，看着像瞬移），
+     只改 class + 重排，靠 .svc 自己的 transform transition 补动画。
+     展开状态记在 state.stackOpen 里，25 秒轮询重渲染后仍然保持。
+     头卡不再有箭头（用户 m08666），展开与否靠牌面自己摊开/叠回表达。
+     注意「当前是叠还是摊」不能直接读 state.stackOpen（它可能是 null = 交给签到状态决定），
+     必须用 groupPiled 求当前实际状态，再取反写回显式值。 */
+  function toggleStack(key) {
+    if (!key) return;
+    const wrap = $("#stack");
+    if (!wrap) return;
+    const group = Array.prototype.filter.call(
+      wrap.children, (el) => el.dataset.key === key);
+    if (!group.length) return;
+    const nowPiled = groupPiled(key, group);
+    state.stackOpen[key] = nowPiled;   // 叠着 → 展开(true)；摊着 → 叠回(false)
+    group.forEach((el, i) => {
+      el.classList.toggle("piled", !nowPiled && i > 0);
+    });
+    stackLayout();
+  }
+  /**
+   * 签到按钮：四种形态共用一套 DOM，靠 class 切换（用户 m22039）。
+   *
+   * - 默认：紫色胶囊 + 「签到」二字
+   * - `.busy`：胶囊收成圆，「签到」淡出，一段弧线绕着圆转圈（加载）
+   * - `.done`：绿圈，弧线收成一笔勾
+   * - `.fail`：红圈，弧线折成两笔叉
+   *
+   * 为什么三个图形都预先渲染、只切 class：换 innerHTML 会丢掉正在跑的
+   * CSS 过渡（弧线转圈时把节点换掉，动画会从零开始闪一下）。三个 svg
+   * 都绝对定位叠在同一处，靠 opacity / dashoffset 决定谁可见。
+   */
+  /**
+   * 正在签到的 provider key 集合（BUGS-v2.63-290 P3-6）。
+   *
+   * 25 秒轮询会调 renderStack()，用 `wrap.innerHTML = html.join("")` 整体重建
+   * #stack —— 挂在按钮上的 `.busy` 随之丢失，用户眼前的转圈变回「签到」，
+   * 而 doCheckin 手上还握着已被替换掉的旧节点，勾/叉动画看不见。
+   * 把「进行中」提升成模块级状态，重绘时按 key 补回 busy 即可。
+   */
+  const busyKeys = new Set();
+
+  function checkBtnHTML(done) {
+    return `<button class="ckbtn ${done ? "done" : ""}" data-act="sign" aria-label="签到">
+      <span class="lbl">${done ? "" : "签到"}</span>
+      <svg class="spin" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>
+      <svg class="ck" viewBox="0 0 24 24"><path d="M4 12.5 L9.5 18 L20 6"/></svg>
+      <svg class="xx" viewBox="0 0 24 24"><path class="x1" d="M6 6 L18 18"/><path class="x2" d="M18 6 L6 18"/></svg>
+    </button>`;
+  }
+
+  /* ============================================================
+     ① 完成反馈
+     ============================================================ */
+  const PALETTE = ["#37e0a6", "#6c8cff", "#9b6cff", "#ffcf5c", "#4bd6ff"];
+  function burst(btn) {
+    const wrap = document.createElement("div");
+    wrap.className = "burst";
+    btn.appendChild(wrap);
+    for (let i = 0; i < 14; i++) {
+      const dot = document.createElement("i");
+      dot.className = "pdot";
+      const ang = (Math.PI * 2 * i) / 14 + Math.random() * 0.4;
+      const dist = 26 + Math.random() * 30;
+      dot.style.setProperty("--dx", Math.cos(ang) * dist + "px");
+      dot.style.setProperty("--dy", Math.sin(ang) * dist + "px");
+      dot.style.background = PALETTE[i % PALETTE.length];
+      const sz = 3 + Math.random() * 4;
+      dot.style.width = dot.style.height = sz + "px";
+      dot.style.animationDelay = (Math.random() * 50) + "ms";
+      wrap.appendChild(dot);
+    }
+    const ring = document.createElement("i");
+    ring.className = "ringburst";
+    wrap.appendChild(ring);
+    setTimeout(() => wrap.remove(), 900);
+  }
+
+  async function doCheckin(svcEl) {
+    const key = svcEl.dataset.key;
+    const p = ((state.status && state.status.providers) || []).find((x) => x.key === key);
+    if (p && !p.ready) {
+      toast(`${p.label} 还没配置好，请到「设置 → 签到配置」填写`);
+      return;
+    }
+    const btn = $(".ckbtn", svcEl);
+    // 这张卡属于哪个账号（多账号堆叠时每张卡都带 data-acct）
+    const acctKey = svcEl.dataset.acct || "";
+    // `.done` 挡住重复签到；`.fail` 放行（失败后允许直接重试）；
+    // `.busy` 挡住重复点击。
+    if (!btn || btn.classList.contains("busy") || btn.classList.contains("done")) return;
+    // 用户 m22039：点下去不能立刻打勾 —— 只进加载态，终态等真实结果。
+    // 先把上一次的 fail 清掉，否则红圈会在转圈时透出来。
+    btn.classList.remove("fail", "done");
+    btn.classList.add("busy");
+    busyKeys.add(key);
+    // 兜底看门狗（用户 m24705）：`.busy` 只有在拿到响应后才会被摘掉，
+    // 一旦桥/网络层异常导致 await 永远不 settle（历史上 CheckinGate 锁泄漏就是这样），
+    // 卡片会永久转圈，只能清后台重开。这里到点强制落成「失败」，让用户能重试。
+    // 取 95 秒：比 api() 给签到类接口的 90 秒超时略长 —— 正常路径上 api() 先抛
+    // AbortError 走 catch 分支，这个看门狗只在 Promise 彻底不 settle 时才生效。
+    let watchdog = 0;
+    const armWatchdog = () => {
+      watchdog = setTimeout(() => {
+        // 95 秒里 25 秒轮询必然重建过 #stack（约 3 次），btn 是点击时抓的那个旧节点。
+        // 只摘旧节点的 class，屏幕上的新按钮会永久停在转圈（BUGS-v2.63-291 P3-2）——
+        // 这里和正常路径一样，先按 data-key + data-acct 找当前节点再动。
+        const liveCard = $$(`#stack .svc[data-key="${key}"]`).find(
+          (el) => (el.dataset.acct || "") === acctKey) || svcEl;
+        const liveBtn = $(".ckbtn", liveCard);
+        if (!liveBtn || !liveBtn.classList.contains("busy")) return;
+        busyKeys.delete(key);
+        liveBtn.classList.remove("busy");
+        liveBtn.classList.add("fail");
+        // 顺带把副标题换掉：只弹 toast 的话，过一会儿没人记得这张卡为什么是叉。
+        // 不改积分/总分（markSvcResult 会把 res.points 当空值清屏），只动文案。
+        const subTxt = $(".svc-subtxt", liveCard);
+        if (subTxt) subTxt.textContent = "无响应 · 可再点一次";
+        toast(`${LABELS[key] || key} 无响应：等了 95 秒仍未拿到结果，可再点一次重试`, 4000);
+      }, 95000);
+    };
+    const clearWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = 0; } };
+    armWatchdog();
+    try {
+      const res = await api("/api/checkin/" + key, { method: "POST" });
+      clearWatchdog();
+      if (p) {
+        p.status = res.status;
+        p.points = res.points || p.points;
+        p.message = res.message;
+        p.total_points = res.total_points;
+      }
+      // 多账号（BUGS-v2.63-290 P3-2）：进度环按 accounts 逐条统计，
+      // 只改 provider 级等于没改 —— 头卡已经 ✓、环上分子仍是旧值，要等下一轮轮询。
+      const acctRow = ((p && p.accounts) || []).find((x) => (x.account_key || "") === acctKey);
+      if (acctRow) {
+        acctRow.status = res.status;
+        acctRow.points = res.points || acctRow.points;
+        acctRow.message = res.message;
+        acctRow.total_points = res.total_points;
+      }
+      // 签到期间轮询可能已整体重建过 #stack（P3-6）：终态要落在屏幕上当前那张卡，
+      // 而不是被替换掉的旧节点 —— 否则勾/叉动画和文案都看不见。
+      const liveCard = $$(`#stack .svc[data-key="${key}"]`).find(
+        (el) => (el.dataset.acct || "") === acctKey) || svcEl;
+      const liveBtn = $(".ckbtn", liveCard) || btn;
+      busyKeys.delete(key);
+      markSvcResult(liveCard, res);
+      // 签完立刻按新状态重排：成功的收进牌堆，失败的留在展开区
+      stackLayout();
+      // 终态：成功/已签 → 勾；失败 → 叉。两者都先摘 busy 再上终态，
+      // 这样弧线动画是「接着转完再变」，不是被硬切。
+      liveBtn.classList.remove("busy");
+      if (res.status === "fail") {
+        liveBtn.classList.add("fail");
+        toast(`${LABELS[key] || key} 失败：${res.message || ""}`, 3600);
+      } else {
+        liveBtn.classList.add("done");
+        setTimeout(() => burst(liveBtn), 120);
+        if (key === "qoder") {
+          // Qoder 是每日 10:00 刷新的积分活动，不是「签到」：直接把后端那句
+          // 「已领取 +100 Credits · 每日 10:00（UTC+8）刷新」透出来（用户 m08264 第 ② 条）。
+          toast(res.message || "已领取 · 每日 10:00（UTC+8）刷新", 3600);
+          if (res.status === "success") { confettiBurst(false); feedPet(true); }
+        } else {
+          toast(`${LABELS[key] || key} 签到成功${res.points ? " " + res.points : ""}`);
+          if (res.status === "success") { confettiBurst(false); feedPet(true); }
+        }
+      }
+      refreshProgress();
+    } catch (err) {
+      clearWatchdog();
+      busyKeys.delete(key);
+      const liveCard = $$(`#stack .svc[data-key="${key}"]`).find(
+        (el) => (el.dataset.acct || "") === acctKey) || svcEl;
+      const liveBtn = $(".ckbtn", liveCard) || btn;
+      liveBtn.classList.remove("busy");
+      liveBtn.classList.add("fail");
+      toast("签到失败：" + err.message, 3200);
+    }
+    clearWatchdog();
+  }
+
+  function markSvcResult(svcEl, res) {
+    svcEl.classList.remove("t-success", "t-fail", "t-already");
+    if (res.status === "success") svcEl.classList.add("t-success");
+    if (res.status === "already") svcEl.classList.add("t-already");
+    if (res.status === "fail") svcEl.classList.add("t-fail");
+    const pts = $(".svc-points", svcEl);
+    if (pts) {
+      // 同 svcPointsHTML：null 不能当 0。
+      // Qoder 的 total_points 是 "100 Credits"、MiniMax 是 "连签 1 天" 这类带单位的字符串，
+      // Number() 会变 NaN —— 那种情况直接原样显示，别退化成只剩「今日 +N」。
+      const rawTp = res.total_points;
+      const empty = (rawTp === null || rawTp === undefined || rawTp === "");
+      const total = empty ? NaN : Number(rawTp);
+      if (isFinite(total) && total >= 0) {
+        pts.innerHTML = fmtNum(total) + (res.points ? `<i class="svc-delta">${escapeHtml(res.points)}</i>` : "");
+        pts.classList.add("has");
+      } else if (!empty && typeof rawTp === "string" && rawTp.trim()) {
+        pts.innerHTML = escapeHtml(rawTp.trim()) + (res.points ? `<i class="svc-delta">${escapeHtml(res.points)}</i>` : "");
+        pts.classList.add("has");
+      } else {
+        pts.textContent = res.points || "";
+        pts.classList.toggle("has", !!res.points);
+      }
+    }
+    const sub = $(".svc-sub", svcEl);
+    if (sub) {
+      // 与 renderStack 同一口径（svcSubText）：Qoder 说「已领取 · 每日 10:00 刷新」，
+      // 其余服务统一「今日已签到 / 请签到」。
+      // 原始 message 挂到 title 上，桌面端悬停仍能看到具体原因，不占卡片空间。
+      const key = svcEl.dataset.key || "";
+      // 只改内层文本节点：sub 里还有 <span class="svc-acct">账号 N</span>
+      // （多账号徽章）与 <span class="svc-subtxt">，整体赋值 textContent 会把徽章一起抹掉，
+      // 表现为「同一组卡里只有被点的那张没有编号」，直到 25 秒轮询重绘才恢复
+      // （BUGS-v2.63-290 P3-1）。没有内层节点时再退回整体赋值，兼容旧骨架。
+      const txt = $(".svc-subtxt", sub);
+      const text = svcSubText({ key: key, status: res.status, message: res.message });
+      if (txt) txt.textContent = text; else sub.textContent = text;
+      if (res.message) sub.title = res.message; else sub.removeAttribute("title");
+    }
+  }
+
+  /**
+   * 首页进度环。
+   *
+   * 用户 m11566（截图）：首页明明是 6 张卡（WorkBuddy 2 个账号叠着、Trae 2 个、
+   * Qoder 1 个、MiniMax 2 个），环上却写「2 / 4 已签」「再签 2 个就满勤啦」——
+   * 因为以前统计的是 `providers` 数组（一家一条），而卡片是按账号出的（`accounts`）。
+   * 多账号一开，分母永远是 4，分子永远是「几家成功」，跟眼睛看到的卡片数完全脱节。
+   *
+   * 现在按账号统计：有 accounts 明细就逐账号算，没有就退回 provider 自己（单账号）。
+   * 已禁用的服务不参与（卡片上标「已禁用」，不该拉低满勤率）。
+   */
+  function refreshProgress() {
+    const list = (state.status && state.status.providers) || [];
+    let done = 0, total = 0;
+    list.forEach((p) => {
+      if (p.enabled === false) return;
+      const accts = (Array.isArray(p.accounts) && p.accounts.length) ? p.accounts : [p];
+      total += accts.length;
+      accts.forEach((a) => {
+        const st = (a && a.status) || "idle";
+        if (st === "success" || st === "already") done++;
+      });
+    });
+    setProgress(done, total);
+  }
+
+  /* ============================================================
+     ④ 最近 7 天：吸附 + 画线
+     ============================================================ */
+  let weekPos = 0, weekEls = [], weekDays = [], weekSelected = 0;
+  const WEEK_WD = ["日", "一", "二", "三", "四", "五", "六"];
+  function parseYMD(s) { const p = String(s).split("-"); return new Date(+p[0], +p[1] - 1, +p[2]); }
+  function fmtYMD(dt) {
+    return dt.getFullYear() + "-" + String(dt.getMonth() + 1).padStart(2, "0") + "-" + String(dt.getDate()).padStart(2, "0");
+  }
+  function addDays(dt, n) { const x = new Date(dt.getTime()); x.setDate(x.getDate() + n); return x; }
+  function renderWeek() {
+    const track = $("#weekTrack");
+    const real = (state.status && state.status.week) || [];   // 真实 7 天（旧→新，最后一天=今天）
+    let days = real.map((d) => ({ day: d.day, wd: d.weekday, ok: !!d.ok, future: false }));
+    if (days.length) {
+      // 补齐「今天之后」的日期，右侧不再空白；多补一些也保证宽屏能铺满
+      const last = parseYMD(days[days.length - 1].day);
+      for (let k = 1; k <= 12; k++) {
+        const nd = addDays(last, k);
+        days.push({ day: fmtYMD(nd), wd: WEEK_WD[nd.getDay()], ok: false, future: true });
+      }
+    }
+    weekDays = days;
+    const todayIdx = real.length - 1;
+    weekSelected = todayIdx >= 0 ? todayIdx : 0;
+    track.innerHTML = days.map((d, i) => {
+      const isToday = i === todayIdx;
+      return `<div class="day ${d.ok ? "ok" : ""} ${isToday ? "today" : ""} ${d.future ? "future" : ""}" data-i="${i}">
+        <span class="wd">周${d.wd}</span><span class="dt">${d.day.slice(8)}</span><span class="dd"></span></div>`;
+    }).join("");
+    weekEls = $$(".day", track);
+    // 每一格都可以点：点哪格就把哪格居中选中
+    weekEls.forEach((el, i) => {
+      el.style.cursor = "pointer";
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (window.__weekDragged) { window.__weekDragged = false; return; }
+        snapWeek(i, true);
+      });
+    });
+    requestAnimationFrame(() => snapWeek(weekSelected, true));
+  }
+  const DAY_W = 64, DAY_GAP = 7, DAY_STEP = DAY_W + DAY_GAP * 2;
+  function weekFirstCenter() { return $("#weekRail").clientWidth / 2; }
+  function weekCenterOf(i) { return DAY_GAP + DAY_W / 2 + i * DAY_STEP; }
+  function weekApply(p, tr) {
+    const track = $("#weekTrack");
+    track.style.transition = tr ? "transform .5s cubic-bezier(.22,1.1,.32,1)" : "none";
+    track.style.transform = `translateX(${p}px)`;
+  }
+  /* 位移要「整格对齐」：让 rail 左边缘永远落在两格之间的间隙上，而不是按格子中心算。
+     按中心算的话（旧写法 weekPos = weekFirstCenter() - weekCenterOf(i)），19 格里今天
+     在第 6 格，位移 -334px 会让第 0..5 格整体跑到 rail 左侧外面，左边缘留下半个圆角
+     卡片边缘（用户截图里那个空框就是这么来的）。改成取 DAY_STEP 的整数倍后，左边缘
+     对齐到间隙，第一个可见格子必然是完整的。今天会偏离正中最多半格（≈39px），肉眼
+     几乎看不出，但不再出现半格。 */
+  function snapWeek(i, draw) {
+    weekSelected = i;
+    const ideal = weekFirstCenter() - weekCenterOf(i);
+    const k = clamp(Math.round(-ideal / DAY_STEP), 0, Math.max(0, weekEls.length - 1));
+    weekPos = -k * DAY_STEP;
+    weekApply(weekPos, true);
+    weekEls.forEach((el, idx) => el.classList.toggle("active", idx === i));
+    if (draw) drawWeekLine(i);
+  }
+  function drawWeekLine(i) {
+    const svg = $("#weekLine"), W = $("#weekRail").clientWidth, y = 11;
+    svg.setAttribute("viewBox", `0 0 ${W} 22`);
+    svg.innerHTML = `<path d="M8,${y} C ${W * 0.35},${y - 7} ${W * 0.65},${y + 7} ${W - 8},${y}"/>`;
+    const path = svg.querySelector("path");
+    const L = path.getTotalLength();
+    path.style.strokeDasharray = L;
+    path.style.strokeDashoffset = NOANIM ? 0 : L;
+    if (NOANIM) return;
+    const dur = 420 + i * 90, start = performance.now();
+    (function step(now) {
+      const t = clamp((now - start) / dur, 0, 1);
+      path.style.strokeDashoffset = L * (1 - (1 - Math.pow(1 - t, 3)));
+      if (t < 1) requestAnimationFrame(step);
+    })(performance.now());
+  }
+  (function bindWeekDrag() {
+    const track = $("#weekTrack"), rail = $("#weekRail");
+    let dragging = false, startX = 0, startPos = 0, lastX = 0, vx = 0, lastT = 0;
+    function nearest(p) {
+      const c = rail.clientWidth / 2 - p;
+      return clamp(Math.round((c - DAY_GAP - DAY_W / 2) / DAY_STEP), 0, weekEls.length - 1);
+    }
+    function rubber(p) {
+      const n = weekEls.length;
+      const maxP = 0;                       // k=0：第 0 格贴左（左边缘落在它前面的间隙里）
+      const minP = -(n - 1) * DAY_STEP;      // k=n-1：最后一格贴左
+      if (p > maxP) return maxP + (p - maxP) * 0.3;
+      if (p < minP) return minP + (p - minP) * 0.3;
+      return p;
+    }
+    track.addEventListener("pointerdown", (e) => {
+      dragging = true; startX = lastX = e.clientX; startPos = weekPos;
+      lastT = performance.now(); vx = 0; window.__weekDragged = false;
+      track.setPointerCapture && track.setPointerCapture(e.pointerId);
+    });
+    track.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - startX, now = performance.now();
+      if (Math.abs(dx) > 6) window.__weekDragged = true;
+      vx = (e.clientX - lastX) / Math.max(now - lastT, 1);
+      lastX = e.clientX; lastT = now;
+      weekApply(rubber(startPos + dx), false);
+      const i = nearest(rubber(startPos + dx));
+      weekEls.forEach((el, k) => el.classList.toggle("active", k === i));
+    });
+    function up() {
+      if (!dragging) return; dragging = false;
+      let target = nearest(weekPos);
+      if (Math.abs(vx) > 0.5) target += (vx > 0 ? -1 : 1) * Math.min(2, Math.round(Math.abs(vx) * 6));
+      snapWeek(clamp(target, 0, weekEls.length - 1), true);
+    }
+    track.addEventListener("pointerup", up);
+    track.addEventListener("pointercancel", up);
+    track.addEventListener("pointerleave", () => { if (dragging) up(); });
+  })();
+
+  /* ============================================================
+     ⑤ 惯性滚轮
+     ============================================================ */
+  function createWheel(el, count, onChange) {
+    const ITEM = 50, pad = 1, total = count + pad * 2;
+    const strip = document.createElement("div");
+    strip.className = "wheel-strip";
+    for (let i = 0; i < total; i++) {
+      const item = document.createElement("div");
+      item.className = "wheel-item";
+      const real = i - pad;
+      item.textContent = real >= 0 && real < count ? String(real).padStart(2, "0") : "";
+      if (real < 0 || real >= count) item.style.opacity = "0";
+      strip.appendChild(item);
+    }
+    el.innerHTML = ""; el.appendChild(strip);
+    let selected = pad, pos = 0, dragging = false, lastY = 0, lastT = 0, vel = 0, raf = null;
+    const targetPos = (idx) => 75 - ((pad + idx) * ITEM + ITEM / 2);
+    function highlight(p) {
+      const center = (75 - p) / ITEM - 0.5;
+      const k = clamp(Math.round(center), 0, total - 1);
+      $$(".wheel-item", strip).forEach((it, j) => it.classList.toggle("on", j === k));
+    }
+    function setPos(p, tr) { strip.style.transition = tr || "none"; strip.style.transform = `translateY(${p}px)`; highlight(p); }
+    function commit() {
+      const center = (75 - pos) / ITEM - 0.5;
+      const idx = clamp(Math.round(center), pad, pad + count - 1);
+      selected = idx - pad;
+      pos = targetPos(selected);
+      strip.style.transition = "transform .42s cubic-bezier(.2,.9,.25,1.08)";
+      strip.style.transform = `translateY(${pos}px)`; highlight(pos);
+      if (onChange) onChange(selected);
+    }
+    const top = () => targetPos(count - 1), bottom = () => targetPos(0);
+    function rubber(p) {
+      if (p < top()) return top() + (p - top()) * 0.32;
+      if (p > bottom()) return bottom() + (p - bottom()) * 0.32;
+      return p;
+    }
+    function momentum() {
+      cancelAnimationFrame(raf);
+      (function frame() {
+        vel *= 0.94; pos += vel;
+        if (Math.abs(vel) < 0.5) { commit(); return; }
+        if (pos < top()) { pos = top() + (pos - top()) * 0.55; vel *= 0.6; }
+        if (pos > bottom()) { pos = bottom() + (pos - bottom()) * 0.55; vel *= 0.6; }
+        setPos(pos, "none");
+        raf = requestAnimationFrame(frame);
+      })();
+    }
+    el.addEventListener("pointerdown", (e) => {
+      // 锁定时完全不响应拖动：让用户明确「先点设置定时」，
+      // 避免滑动滚轮误改时间（原来一碰就变）。
+      if (state.wheelLocked) return;
+      dragging = true; cancelAnimationFrame(raf);
+      lastY = e.clientY; lastT = performance.now(); vel = 0;
+      el.setPointerCapture && el.setPointerCapture(e.pointerId);
+      strip.style.transition = "none";
+    });
+    el.addEventListener("pointermove", (e) => {
+      if (!dragging || state.wheelLocked) return;
+      const dy = e.clientY - lastY, now = performance.now();
+      vel = (dy / Math.max(now - lastT, 1)) * 16;
+      lastY = e.clientY; lastT = now;
+      pos = rubber(pos + dy); setPos(pos, "none");
+    });
+    function up() { if (!dragging) return; dragging = false; if (Math.abs(vel) > 0.6) momentum(); else commit(); }
+    el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
+    el.addEventListener("pointerleave", () => { if (dragging) up(); });
+    pos = targetPos(pad); setPos(pos, "none");
+    return {
+      get: () => selected,
+      setTo: (v) => { selected = clamp(v, 0, count - 1); pos = targetPos(selected); setPos(pos, "transform .3s ease"); if (onChange) onChange(selected); },
+    };
+  }
+  /* 滚轮锁定：默认锁住，点「设置定时」才解锁，避免误滑改掉时间。
+     解锁后按钮变成「取消」，再点一次又锁上。 */
+  function applyWheelLock(locked) {
+    state.wheelLocked = !!locked;
+    const box = $("#timeWheelBox");
+    if (box) box.classList.toggle("locked", state.wheelLocked);
+    const lock = $("#twLock");
+    if (lock) lock.hidden = !state.wheelLocked;
+    const btn = $("#editSched");
+    if (btn) {
+      btn.textContent = state.wheelLocked ? "设置定时" : "取消修改";
+      btn.classList.toggle("editing", !state.wheelLocked);
+    }
+    const save = $("#saveSched");
+    if (save) save.disabled = state.wheelLocked;
+    // 随机浮动滑块跟滚轮同一把锁：锁定态禁用拖动并灰化，解锁后可调
+    const jf = $("#jitterField");
+    if (jf) jf.classList.toggle("locked", state.wheelLocked);
+    const jel = $("#schedJitter");
+    if (jel) jel.disabled = state.wheelLocked;
+  }
+
+  function initWheels() {
+    if (state.wheelHour) return;
+    const disp = $("#twDisplay");
+    function onChange() {
+      const h = String(state.wheelHour.get()).padStart(2, "0");
+      const m = String(state.wheelMin.get()).padStart(2, "0");
+      disp.textContent = `${h}:${m}`;
+    }
+    state.wheelHour = createWheel($("#hourWheel"), 24, onChange);
+    state.wheelMin = createWheel($("#minWheel"), 60, onChange);
+    const t = (state.status && state.status.scheduler && state.status.scheduler.times[0]) || "08:30";
+    const [hh, mm] = t.split(":").map((x) => parseInt(x, 10));
+    state.wheelHour.setTo(isNaN(hh) ? 8 : hh);
+    state.wheelMin.setTo(isNaN(mm) ? 30 : mm);
+    onChange();
+    applyWheelLock(true);          // 默认锁定（滚轮 + 随机浮动一起），需要点「设置定时」才解锁
+    $("#autoOn").checked = !!(state.status && state.status.scheduler && state.status.scheduler.enabled);
+    const jit = (state.status && state.status.scheduler && state.status.scheduler.jitter_min);
+    const jv = Math.max(0, Math.min(240, jit == null ? 30 : parseInt(jit, 10) || 0));
+    paintJitter(jv);
+  }
+
+  /* ============================================================
+     记录页头图：日历（标出本月已签到日 + 今天）
+     ============================================================ */
+  function renderCalHero() {
+    const grid = $("#calGrid");
+    if (!grid) return;
+    const st = state.status || {};
+    const hasDay = typeof st.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(st.day);
+    const d = hasDay ? new Date(st.day + "T00:00:00") : new Date();
+    const y = d.getFullYear(), m = d.getMonth(), today = d.getDate();
+    const firstDow = new Date(y, m, 1).getDay();      // 0=周日
+    const days = new Date(y, m + 1, 0).getDate();
+    // 已签到日：从 week 序列里取当月且 ok 的日期
+    const okDays = new Set();
+    (st.week || []).forEach((w) => {
+      if (w && w.ok && typeof w.day === "string" && w.day.slice(0, 7) === st.day.slice(0, 7)) {
+        okDays.add(parseInt(w.day.slice(8), 10));
+      }
+    });
+    if (st.status && st.status.providers) { /* noop：占位，保持结构可扩展 */ }
+    const moEl = $("#calMonth"); if (moEl) moEl.textContent = (m + 1) + "月";
+    const yrEl = document.querySelector(".cal-yr"); if (yrEl) yrEl.textContent = String(y);
+    let html = "";
+    for (let i = 0; i < firstDow; i++) html += `<span class="cal-d wd"></span>`;
+    for (let day = 1; day <= days; day++) {
+      let cls = "";
+      if (okDays.has(day)) cls += "on ";
+      if (day === today) cls += "today ";
+      html += `<span class="cal-d ${cls.trim()}">${day}</span>`;
+    }
+    grid.innerHTML = html;
+  }
+
+  /* ============================================================
+     ⑦ 吸顶大标题：滚动视差 / 压暗 / 标题飞入 + 下拉放大 + 松手吸附
+     ============================================================ */
+  const FOLD = 160;         // 折叠阈值(px)：大标题飞入 + 头图压暗的滚动行程（越大越"慢慢"）
+  const PULL_MAX = 96;      // 下拉最大放大位移(px)
+  const PULL_RESIST = 0.52; // 下拉阻尼
+  const scr = {
+    hero: null, head: null, img: null, title: null, sub: null, kicker: null, shade: null,
+    fly: null, name: "",
+    progress: 0, pull: 0, raf: 0,
+    mFrom: null, mTo: null, metricsDirty: true,
+  };
+  const appbarEl = () => $("#appbar");
+
+  // 固定层「飞行标题」节点（脱离头图 overflow 裁切，才能横向飞进导航栏）
+  function ensureFlyTitle() {
+    if (scr.fly) return scr.fly;
+    const el = document.createElement("div");
+    el.className = "fly-title";
+    el.setAttribute("aria-hidden", "true");
+    document.body.appendChild(el);
+    scr.fly = el;
+    return el;
+  }
+
+  function activeHero() {
+    const view = $$(".view").find((v) => !v.hidden);
+    if (!view) return null;
+    return view.querySelector(".hero");
+  }
+  function cacheHero() {
+    scr.hero = activeHero();
+    scr.head = scr.hero ? scr.hero.querySelector(".hero-head") : null;
+    scr.img = scr.hero ? scr.hero.querySelector(".hero-img") : null;
+    scr.title = scr.hero ? scr.hero.querySelector(".hero-title") : null;
+    scr.sub = scr.hero ? scr.hero.querySelector(".hero-sub") : null;
+    scr.kicker = scr.hero ? scr.hero.querySelector(".hero-kicker") : null;
+    scr.shade = scr.hero ? scr.hero.querySelector(".hero-shade") : null;
+    scr.abt = $("#viewTitle");
+    scr.name = scr.title ? scr.title.textContent.trim() : "";
+    const fly = ensureFlyTitle();
+    if (fly) fly.textContent = scr.name;
+    // 在 scrollY=0 时测量起点，记录「绝对文档坐标」，滚动时随头图自然上移
+    measureFly();
+  }
+  // 起点：头图里大标题的「文字实际矩形」（左边缘 + 垂直中心，绝对坐标）；终点：导航栏正中
+  function measureFly() {
+    scr.metricsDirty = false;
+    if (!scr.title) { scr.mFrom = null; return; }
+    let w = scr.title.getBoundingClientRect().width;
+    try {
+      const rg = document.createRange(); rg.selectNodeContents(scr.title);
+      const tw = rg.getBoundingClientRect().width; if (tw) w = tw;
+    } catch (_) {}
+    const tr = scr.title.getBoundingClientRect();
+    if (!tr.width) { scr.mFrom = null; return; }
+    scr.mFrom = { left: tr.left, topAbs: tr.top + (window.scrollY || 0), w: w, h: tr.height };
+    const bar = appbarEl();
+    const br = bar ? bar.getBoundingClientRect() : null;
+    // 落点 = 导航栏「内容区」正中（要扣掉状态栏 padding-top）
+    const barTop = br ? br.top : 0;
+    const inset = br ? (br.height - 56) / 2 : 0;   // --barh:56px，差值即状态栏高度
+    scr.mTo = { cx: br ? br.left + br.width / 2 : window.innerWidth / 2, cy: barTop + inset + 28 };
+  }
+
+  function renderHero() {
+    const p = scr.progress, pull = scr.pull;
+    const bar = appbarEl();
+    const scrolled = (window.scrollY > 8) || p >= 0.98;
+    if (bar) bar.classList.toggle("frosted", scrolled);
+    // 提示条（#hint）停在导航栏那一条线上，滚动后标题飞进栏内会被压住 —— 同步把根节点标上 scrolled，
+    // CSS 里让提示条顺势下移到栏下方。
+    document.documentElement.classList.toggle("scrolled", scrolled);
+
+    // 0.5× 速度视差 + 下拉放大
+    if (scr.img) {
+      const ty = -p * FOLD * 0.5;
+      scr.img.style.transform = `translate3d(0,${ty.toFixed(1)}px,0) scale(${(1 + pull / 300).toFixed(3)})`;
+    }
+    if (scr.shade) scr.shade.style.opacity = String(Math.min(1, p * 1.05 + pull / 500));
+    // 副标题（日期）+ 小标签 随滚动淡出
+    const softOp = String(Math.max(0, 1 - p * 2.6));
+    if (scr.sub) scr.sub.style.opacity = softOp;
+    if (scr.kicker) scr.kicker.style.opacity = softOp;
+
+    // 大标题：从左 -> 中、从大 -> 小，飞进导航栏正中
+    const fly = scr.fly;
+    let flying = false;
+    if (p > 0.001 && fly) {
+      if (scr.metricsDirty || !scr.mFrom) measureFly();
+      if (scr.mFrom) {
+        if (scr.title) scr.title.style.opacity = "0";        // 原文字隐去，避免重影
+        const e = p * p * (3 - 2 * p);                        // easeInOut
+        const fromLeft = scr.mFrom.left;                     // 左边缘
+        const fromCy = scr.mFrom.topAbs - (window.scrollY || 0) + scr.mFrom.h / 2;
+        const s = 1 - (1 - 16 / 38) * e;                      // 38px -> 16px
+        const curW = scr.mFrom.w * s;                         // 当前文字宽
+        const targetLeft = scr.mTo.cx - curW / 2;             // 使文字中心落到导航栏正中
+        const left = fromLeft + (targetLeft - fromLeft) * e;  // 左边缘从 18 -> 居中
+        const cy = fromCy + (scr.mTo.cy - fromCy) * e;
+        fly.style.left = left.toFixed(1) + "px";
+        fly.style.top = cy.toFixed(1) + "px";
+        fly.style.transform = `translate(0,-50%) scale(${s.toFixed(3)})`;
+        // 近末端交叉溶解到导航栏原生（清晰的）居中标题
+        const hand = clamp((p - 0.9) / 0.09, 0, 1);
+        fly.style.opacity = String(clamp(p * 5, 0, 1) * (1 - hand));
+        if (scr.abt) scr.abt.style.opacity = String(hand);
+        flying = true;
+      }
+    }
+    if (!flying) {
+      if (fly) fly.style.opacity = "0";
+      if (scr.title) scr.title.style.opacity = "1";
+      if (scr.abt) scr.abt.style.opacity = "0";
+    }
+  }
+  function updateScroll() {
+    const y = window.scrollY || 0;
+    scr.progress = Math.max(0, Math.min(1, y / FOLD));
+    renderHero();
+  }
+  let scrollQueued = false;
+  function onScroll() {
+    if (NOANIM) return;
+    if (scrollQueued) return;
+    scrollQueued = true;
+    requestAnimationFrame(() => { scrollQueued = false; updateScroll(); });
+  }
+  // 当前滚动顶（用于下拉判断：首屏且未滚动时才允许放大）
+  function atTop() { return (window.scrollY || 0) <= 0; }
+
+  // 下拉放大 + 松手吸附（速度优先 -> 收到底 / 弹回，绝不停半路）
+  // 同一套手势兼做「全站下拉刷新余额」：拉得浅 = 原样（放大头图 / 收到底），
+  // 拉过 REF_TH 就转为刷新余额，不再滚动。
+  (function bindPull() {
+    let startY = 0, startX = 0, pulling = false, lastTs = 0, lastPull = 0, vel = 0;
+    const TH = 62;
+    const REF_TH = 84;          // 触发刷新余额的下拉量（scr.pull 已阻尼，对应手指约 160px）
+    const ptr = () => $("#ptr");
+    const ptrText = () => $("#ptrText");
+    let ptrState = "idle";      // idle | dragging | armed | busy | ok | fail
+
+    function paintPtr(show, ratio) {
+      const el = ptr();
+      if (!el) return;
+      const t = ptrText();
+      if (!show) {
+        el.style.setProperty("--ptr-o", "0");
+        el.style.setProperty("--ptr-y", "0px");
+        el.style.setProperty("--ptr-s", ".9");
+        return;
+      }
+      el.style.setProperty("--ptr-o", String(Math.min(1, 0.35 + ratio * 0.9)));
+      el.style.setProperty("--ptr-y", (Math.min(1, ratio) * 26).toFixed(1) + "px");
+      el.style.setProperty("--ptr-s", String(0.9 + Math.min(1, ratio) * 0.1));
+      if (ptrState === "dragging" || ptrState === "armed") {
+        el.classList.toggle("armed", ratio >= 1);
+        if (t) t.textContent = ratio >= 1 ? "松手刷新余额" : "下拉刷新余额";
+      }
+    }
+    function setPtrState(s, text) {
+      const el = ptr();
+      if (!el) return;
+      ptrState = s;
+      el.classList.remove("armed", "busy", "ok", "fail", "dragging");
+      if (s !== "idle") el.classList.add(s);
+      if (text !== undefined && ptrText()) {
+        const t = ptrText();
+        t.textContent = text;
+        // 与全站提示条同一套动画：从中间向两侧扩散 + 由模糊转清晰
+        if (!NOANIM) {
+          t.classList.remove("pop", "vanish");
+          void t.offsetWidth;
+          t.classList.add("pop");
+        }
+      }
+      if (s === "idle") { el.style.setProperty("--ptr-o", "0"); el.style.setProperty("--ptr-y", "0px"); }
+      else {
+        el.style.setProperty("--ptr-o", "1");
+        el.style.setProperty("--ptr-y", "26px");
+        el.style.setProperty("--ptr-s", "1");
+      }
+    }
+    function resetPtrLater(ms) {
+      window.setTimeout(() => {
+        if (ptrState === "ok" || ptrState === "fail") {
+          // 结果提示退场也走「雾化上飘」那一套，和全站提示条一致
+          const t = ptrText();
+          if (t && !NOANIM) {
+            t.classList.remove("pop");
+            void t.offsetWidth;
+            t.classList.add("vanish");
+            window.setTimeout(() => { t.classList.remove("vanish"); }, 640);
+          }
+          setPtrState("idle");
+        }
+      }, ms);
+    }
+
+    async function doRefresh() {
+      if (ptrState === "busy") return;
+      setPtrState("busy", "正在刷新余额…");
+      let ok = false;
+      try {
+        ok = await refreshBalances({ silent: true });
+      } catch (_) {
+        ok = false;
+      }
+      setPtrState(ok ? "ok" : "fail", ok ? "余额已更新" : "刷新失败");
+      resetPtrLater(760);              // 结果只做一次确认提示，别让指示器杵在那儿
+    }
+
+    document.addEventListener("touchstart", (e) => {
+      if (NOANIM || !atTop() || e.touches.length !== 1) { pulling = false; return; }
+      const container = e.target.closest(".view");
+      if (!container || !container.querySelector(".hero")) { pulling = false; return; }
+      startY = e.touches[0].clientY; startX = e.touches[0].clientX; pulling = true;
+      lastTs = performance.now(); lastPull = 0; vel = 0;
+    }, { passive: true });
+    document.addEventListener("touchmove", (e) => {
+      if (!pulling) return;
+      const dy = e.touches[0].clientY - startY;
+      const dx = e.touches[0].clientX - startX;
+      if (dy <= 0 || Math.abs(dx) > dy * 1.2) { pulling = false; return; }
+      if (!atTop()) { pulling = false; return; }
+      e.preventDefault();               // 阻止原生回弹/滚动，交给我们
+      const now = performance.now();
+      const target = Math.min(PULL_MAX, dy * PULL_RESIST);
+      scr.pull = target;
+      vel = (target - lastPull) / Math.max(1, now - lastTs); // px/ms
+      lastTs = now; lastPull = target;
+      // 下拉指示器：超过 PULL_MAX 的 8% 才露头，避免轻扫就闪
+      if (target > PULL_MAX * 0.08) {
+        hideHint();                     // 提示条和指示器共用一个位置，别叠在一起
+        const el = ptr();
+        if (el) {
+          // 上一轮的 ok/fail 残留必须先摘掉，否则新一轮拖动会顶着绿色的「余额已更新」
+          if (ptrState !== "dragging") el.classList.remove("ok", "fail", "busy");
+          el.classList.add("dragging");
+        }
+        ptrState = "dragging";
+        paintPtr(true, target / REF_TH);
+      }
+      cancelAnimationFrame(scr.raf);
+      scr.raf = requestAnimationFrame(renderHero);
+    }, { passive: false });
+    function endPull() {
+      if (!pulling) return;
+      pulling = false;
+      const pulled = scr.pull;
+      const el = ptr();
+      if (el) el.classList.remove("dragging");
+      // 拉过刷新阈值：优先刷新余额，不做「收到底」
+      if (pulled >= REF_TH) {
+        scr.pull = 0;
+        cancelAnimationFrame(scr.raf);
+        scr.raf = requestAnimationFrame(renderHero);
+        doRefresh();
+        return;
+      }
+      // 速度优先：快速下拉(>0.35px/ms)或超过阈值一半 -> 收到底；否则弹回
+      const toOpen = vel > 0.35 || pulled > TH / 2;
+      scr.pull = 0;
+      if (toOpen) {
+        // 收到底：折叠英雄+吸顶栏，滚到刚好折叠位置
+        const target = Math.max(FOLD, 1);
+        try { window.scrollTo({ top: target, behavior: NOANIM ? "auto" : "smooth" }); } catch (_) { window.scrollTo(0, target); }
+      }
+      cancelAnimationFrame(scr.raf);
+      scr.raf = requestAnimationFrame(renderHero);
+      if (ptrState === "dragging" || ptrState === "armed") setPtrState("idle");
+    }
+    document.addEventListener("touchend", endPull, { passive: true });
+    document.addEventListener("touchcancel", endPull, { passive: true });
+  })();
+
+  /* ============================================================
+     ⑥ 圆形扩散转场
+     ============================================================ */
+  const views = { home: "#viewHome", logs: "#viewLogs", stats: "#viewStats", settings: "#viewSettings", prefs: "#viewPrefs" };
+  let switching = false;
+  let switchTimer = 0;
+  const VIEW_TITLES = { home: "签到中心", logs: "记录", stats: "统计", settings: "配置", prefs: "设置" };
+  function setDocTitle(name) {
+    const t = VIEW_TITLES[name] || VIEW_TITLES.home;
+    try { document.title = t; } catch (_) {}
+    const h = $("#viewTitle");
+    if (h) h.textContent = t;
+  }
+
+  /**
+   * 当前页重复点同一个 tab → 就地刷新（用户 m14411）。
+   *
+   * 原来这里直接 return，用户点第二下完全没反应，像卡住了。
+   * 刷新只重跑该页自己的渲染与数据拉取，不播转场动画、不滚回顶部
+   * （用户可能正看到一半，把他弹回顶部比不刷新更烦）。
+   */
+  function refreshCurrentView(name) {
+    if (name === "home") {
+      loadAll({ light: true });
+      loadAssets(false);
+      if (state.growthLoaded) loadGrowth(false);
+    } else if (name === "logs") {
+      renderCalHero();
+      renderLogs();
+    } else if (name === "stats") {
+      renderStatsView();
+    } else if (name === "settings") {
+      renderProviderEditors();
+      renderTokenHealth();
+      loadAutoDiag();
+    } else if (name === "prefs") {
+      // 设置页（用户 m15092）：使用说明 / 后台可靠性 / 外观 / 水滴宠物 / 关于
+      renderGuide();
+      renderBgPanel();
+      renderThemeGrids();
+      renderPetCard();
+      renderVersion();
+    }
+  }
+
+  function switchView(name, x, y) {
+    const target = $(views[name]);
+    if (!target) return;
+    // 记住当前 tab：WebView 被系统回收 / 登录页回来整页重载后，能回到原来那一页
+    // （否则从「网页登录 Qoder」返回时会莫名其妙跳回首页，用户以为数据丢了）
+    try { localStorage.setItem("signhub_view", name); } catch (_) {}
+    const cur = $$(".view").find((v) => !v.hidden);
+    if (cur === target) {
+      // 重复点当前 tab = 刷新当前页（用户 m14411）
+      setDocTitle(name);
+      refreshCurrentView(name);
+      return;
+    }
+    setDocTitle(name);
+
+    // 记下方向：新 tab 在原 tab 右边就向左推
+    const order = ["home", "logs", "stats", "settings", "prefs"];
+    const prevKey = cur ? cur.id.replace(/^view/, "").toLowerCase() : "home";
+    const dir = order.indexOf(name) >= order.indexOf(prevKey) ? 1 : -1;
+    // 设置页没有自己的 tab：胶囊与图标都停在它的父页「配置」上，用户不会看到胶囊凭空消失
+    const pillKey = name === "prefs" ? "settings" : name;
+
+    // 胶囊与图标状态必须无条件先更新 —— 上一轮动画没播完时也要立刻跟随手指，
+    // 否则连点会「按了没反应」。这是「不跟手」的主因。
+    movePill(pillKey, NOANIM);
+    popIcon(pillKey);
+    $$(".tab").forEach((t) => t.classList.toggle("active", t.dataset.view === pillKey));
+    // 齿轮只在非配置页出现；切 tab 时退出资产宫格（用户 m14411）
+    syncGear(name);
+    exitAssetMulti();
+
+    if (NOANIM) {
+      $$(".view").forEach((v) => (v.hidden = v !== target));
+      window.scrollTo({ top: 0 });
+      // P2R3（BUGS-v2.2）：横幅跟着当前可见 view 走，必须放在 hidden 更新之后
+      refreshCredsAlert();
+      if (name === "logs") renderLogs();
+      if (name === "stats") renderStatsView();
+      if (name === "settings") loadAutoDiag();
+      if (name === "prefs") refreshCurrentView("prefs");
+      scr.progress = 0; scr.pull = 0; cacheHero(); renderHero();
+      return;
+    }
+
+    switching = true;
+
+    // 内容：旧视图立即隐藏，新视图沿方向轻推淡入
+    $$(".view").forEach((v) => (v.hidden = v !== target));
+    window.scrollTo({ top: 0 });
+    // P2R3（BUGS-v2.2）：同上，hidden 更新后把横幅搬到新 view 里
+    refreshCredsAlert();
+
+    target.classList.remove("push-left", "push-right");
+    void target.offsetWidth;                     // 强制重排，让动画能重播
+    target.classList.add(dir >= 0 ? "push-left" : "push-right");
+
+    // 重内容渲染挪到下一帧，先把转场推出去 —— 统计页要画热力图/趋势/勋章，
+    // 同步渲染会卡住主线程 100ms+，手感就是「点了不动」。
+    requestAnimationFrame(() => {
+      if (name === "logs") { renderCalHero(); renderLogs(); }
+      if (name === "stats") renderStatsView();
+      if (name === "settings") loadAutoDiag();
+      if (name === "prefs") refreshCurrentView("prefs");
+      scr.progress = 0; scr.pull = 0; cacheHero(); renderHero();
+    });
+
+    // 用可覆盖的定时器：连点时旧的收尾不会把新一轮的状态提前清掉
+    clearTimeout(switchTimer);
+    switchTimer = window.setTimeout(() => {
+      target.classList.remove("push-left", "push-right");
+      switching = false;
+    }, 400);
+  }
+
+  /* ============================================================
+     齿轮入口（用户 m14411）
+     - 顶栏右上角那个按钮以前是「主题」，现在改成「齿轮」
+     - 齿轮只出现在配置页右上角（用户原话：「设置齿轮只设置在配置页的右上角
+       代替主题按键」）；其它页面顶栏保持干净，进配置页走底栏「配置」
+     ============================================================ */
+  /* 用户 m14954 纠正：齿轮必须「点得进去」。
+     上一版理解成「只在配置页显示」，结果其它页面它被 hidden 掉，
+     等于右上角没有入口。现在改成：**所有页面都显示**，点它进配置页；
+     已经停在配置页时给它加 .on 表示当前就在这一页。 */
+  /* 用户 m15092 再纠正：齿轮进的是**独立的「设置页」**（外观 / 水滴宠物 / 关于），
+     不是底栏那个「配置」页。所以高亮状态跟随 prefs，配置页不再高亮。 */
+  function syncGear(name) {
+    const g = $("#gearEntry");
+    if (!g) return;
+    // 设置页里齿轮换成一个「←」返回键，位置相同、含义相同（都是"离开当前页"）
+    g.hidden = (name === "prefs");
+    g.classList.toggle("on", name === "prefs");
+    g.setAttribute("aria-current", name === "prefs" ? "page" : "false");
+    const b = $("#prefsBack");
+    if (b) b.hidden = (name !== "prefs");
+  }
+
+  /* ============================================================
+     水滴胶囊：前沿先到、后沿慢半拍 -> 中途拉长变扁 -> 弹簧回弹停稳
+     - 前沿 / 后沿各用一条阻尼弹簧（前沿 K 大跑得快，后沿 K 小慢半拍）
+     - 两者错位 => 过程中胶囊被拉长，再按拉伸量整体压扁
+     - 领先端冒出一颗「水珠」强化流动性；总时长 400ms，收尾带轻微回弹
+     ============================================================ */
+  const pill = { x: 0, w: 0, raf: 0, lx: -1, lw: -1 };
+
+  function pillGeometry(name) {
+    const bar = $(".tabbar");
+    const tab = $(`.tab[data-view="${name}"]`);
+    if (!bar || !tab) return null;
+    const br = bar.getBoundingClientRect();
+    const tr = tab.getBoundingClientRect();
+    const pad = Math.min(tr.width * 0.18, 26);
+    return { x: tr.left - br.left + pad, w: tr.width - pad * 2 };
+  }
+
+  /** 位置未变就不写 DOM —— 每帧设置 left/width 会触发重排，是「不跟手」的隐性来源 */
+  function paintPill(el, left, w, squashY) {
+    if (pill.lx !== left) { el.style.left = left + "px"; pill.lx = left; }
+    if (pill.lw !== w) { el.style.width = w + "px"; pill.lw = w; }
+    if (squashY !== undefined) el.style.transform = `translate3d(0,50%,0) scaleY(${squashY.toFixed(3)})`;
+  }
+
+  /** 立即落位（无动画），用于首次渲染、resize 与 NOANIM */
+  function movePill(name, instant) {
+    const el = $("#tabPill");
+    if (!el) return;
+    const g = pillGeometry(name);
+    if (!g) return;
+    if (instant || NOANIM) {
+      cancelAnimationFrame(pill.raf);
+      el.classList.remove("flowing");
+      el.style.transition = "";
+      el.style.opacity = "1";
+      paintPill(el, g.x, g.w);
+      el.style.transform = "translate3d(0,50%,0) scaleY(1)";
+      pill.x = g.x; pill.w = g.w;
+      return;
+    }
+
+    // 终点已知就用精确目标；若 pill 尚未初始化（w<=0）则先取当前选中项几何，保证不跳
+    let fromX = pill.x, fromW = pill.w;
+    if (fromW <= 1) {
+      const act = $$(".tab").find((t) => t.classList.contains("active"));
+      const sg = act ? pillGeometry(act.dataset.view) : null;
+      if (sg) { fromX = sg.x; fromW = sg.w; }
+    }
+    const toX = g.x, toW = g.w;
+    const fromRight = fromX + fromW, toRight = toX + toW;
+
+    el.style.opacity = "1";
+    el.style.transition = "";
+    el.classList.add("flowing");            // 打开领先端水珠
+    cancelAnimationFrame(pill.raf);
+
+    const DUR = 190;                       // 主流动段；+约 90ms 收尾 ≈ 总 280ms（原来 400ms，偏拖）
+    const t0 = performance.now();
+    const dir = (toX + toW / 2) >= (fromX + fromW / 2) ? 1 : -1;   // +1 向右移动，-1 向左
+
+    // 增量式阻尼弹簧：逐帧推进，保留速度状态（不能每帧重算积分，否则一帧跳完）
+    // 前沿快（K 大 / C 偏小）先冲出去，后沿慢半拍（K 小 / C 偏大）被落在后面。
+    // 关键：按移动方向决定「前沿」是左边缘还是右边缘 —— 朝目标那一侧的边缘先走。
+    // K/C 调硬一档：追赶感更强，连点时不会明显「掉在手指后面」。
+    const mkSpring = (from, to, k, c) => ({ x: from - to, v: 0, k, c });
+    let front, back;
+    if (dir > 0) {
+      front = mkSpring(fromRight, toRight, 1100, 46);   // 向右：右边缘先冲
+      back  = mkSpring(fromX, toX, 520, 56);            //       左边缘慢半拍
+    } else {
+      front = mkSpring(fromX, toX, 1100, 46);           // 向左：左边缘先冲
+      back  = mkSpring(fromRight, toRight, 520, 56);    //       右边缘慢半拍
+    }
+
+    let last = t0;
+
+    const step = (now) => {
+      const dt = Math.min((now - last) / 1000, 1 / 30);   // 限幅，避免掉帧时爆走
+      last = now;
+
+      // 子步积分，保证稳定
+      const sub = 4, h = dt / sub;
+      for (let i = 0; i < sub; i++) {
+        front.v += (-front.k * front.x - front.c * front.v) * h;
+        front.x += front.v * h;
+        back.v += (-back.k * back.x - back.c * back.v) * h;
+        back.x += back.v * h;
+      }
+
+      let left, right;
+      if (dir > 0) { left = toX + back.x;  right = toRight + front.x; }
+      else         { left = toX + front.x; right = toRight + back.x; }
+      const w = Math.max(14, right - left);
+
+      // 拉伸越多，整体越扁一点（宽度吃掉体积 → 高度补偿性压扁）
+      const stretch = Math.abs(w - toW) / Math.max(toW, 1);
+      const squashY = Math.max(0.8, 1 - stretch * 0.2);
+
+      paintPill(el, Math.min(left, right), w, squashY);
+
+      // 领先端方向：向右移动时水珠在右端，向左移动时在左端
+      el.setAttribute("data-lead", dir > 0 ? "right" : "left");
+
+      // 两个弹簧都收敛了就提前收尾，避免尾部拖沓
+      const settled = Math.abs(front.x) < 0.6 && Math.abs(front.v) < 12 &&
+                      Math.abs(back.x) < 0.6 && Math.abs(back.v) < 12;
+
+      if (now - t0 < DUR && !settled) {
+        pill.raf = requestAnimationFrame(step);
+      } else {
+        // 收尾：精确落到目标并恢复高度（90ms 轻微回弹 overshoot）
+        el.classList.remove("flowing");
+        el.style.transition = "left 90ms cubic-bezier(.34,1.56,.64,1), width 90ms cubic-bezier(.34,1.56,.64,1), transform 90ms cubic-bezier(.34,1.56,.64,1)";
+        paintPill(el, toX, toW);
+        el.style.transform = "translate3d(0,50%,0) scaleY(1)";
+        window.setTimeout(() => { el.style.transition = ""; }, 110);
+        pill.x = toX; pill.w = toW;
+      }
+    };
+    pill.raf = requestAnimationFrame(step);
+  }
+
+  /** 图标先缩小再弹回 */
+  function popIcon(name) {
+    const tab = $(`.tab[data-view="${name}"]`);
+    if (!tab) return;
+    tab.classList.remove("squash");
+    void tab.offsetWidth;
+    tab.classList.add("squash");
+    window.setTimeout(() => tab.classList.remove("squash"), 280);
+  }
+  $$(".tab").forEach((tab) => {
+    // 触摸/鼠标按下即响应：click 在移动端有 50~100ms 的延迟（等双击判定），
+    // 那一段就是「点了不跟手」的直接来源。pointerdown 先动，click 再来时已被
+    // switchView 的 cur===target 早退吃掉，不会重复执行。
+    let lastDown = 0;
+    const fire = () => {
+      const r = tab.getBoundingClientRect();
+      switchView(tab.dataset.view, r.left + r.width / 2, r.top + r.height / 2 - 10);
+    };
+    tab.addEventListener("pointerdown", (e) => {
+      if (e.button !== undefined && e.button > 0) return;   // 只认左键/单指
+      lastDown = performance.now();
+      fire();
+    }, { passive: true });
+    tab.addEventListener("click", () => {
+      if (performance.now() - lastDown < 600) return;        // 刚由 pointerdown 处理过
+      fire();
+    });
+  });
+
+  /* ============================================================
+     记录 + 统计
+     ============================================================ */
+  let cachedLogs = [];
+  async function loadLogs() {
+    try {
+      const q = "/api/logs?limit=60" + (state.logFilter ? "&provider=" + state.logFilter : "");
+      const d = await api(q);
+      cachedLogs = d.logs || [];
+    } catch (_) { cachedLogs = []; }
+    return cachedLogs;
+  }
+  function renderLogs() {
+    const box = $("#logList");
+    const logs = cachedLogs;
+    if (!logs.length) {
+      box.innerHTML = `<div class="empty">暂无记录</div>`;
+      $("#logStats").textContent = "";
+      return;
+    }
+    const succ = logs.filter((l) => l.status === "success" || l.status === "already").length;
+    $("#logStats").textContent = `成功 ${succ} / ${logs.length}`;
+    box.innerHTML = logs.map((l) => {
+      const sc = l.status === "fail" ? "s-fail" : (l.status === "already" ? "s-already" : "s-succ");
+      return `<div class="log-item">
+        <div class="li-main">
+          <div class="li-top"><span class="li-prov">${escapeHtml(LABELS[l.provider] || l.provider)}</span>
+            ${l.points ? `<span class="li-pts">${escapeHtml(l.points)}</span>` : ""}</div>
+          <div class="li-time">${(l.created_at || "").replace("T", " ").slice(0, 19)}</div>
+          <div class="li-msg">${escapeHtml(l.message || "")}</div>
+        </div>
+        <span class="li-badge ${sc}">${STATUS_CN[l.status] || l.status}</span></div>`;
+    }).join("");
+  }
+  function renderStats() {
+    const rows = $("#statRows");
+    if (!state.stats) { rows.innerHTML = `<div class="empty">暂无统计</div>`; return; }
+    const days = state.stats.month_done_days || {};
+    $("#statMonth").textContent = state.stats.month || "";
+    // 只画后端真正认得的那几家（电脑端 Python 后端还没有豆包），
+    // 否则会多出一行永远 0 天的空统计。
+    const alive = (state.status && state.status.providers) || [];
+    const keys = Object.keys(LABELS).filter((k) => !alive.length || alive.some((x) => x.key === k));
+    const max = Math.max(1, ...keys.map((k) => days[k] || 0));
+    rows.innerHTML = keys.map((k) => {
+      const n = days[k] || 0;
+      return `<div class="stat-row">
+        <span class="sr-name">${LABELS[k]}</span>
+        <span class="sr-bar"><span class="sr-fill" style="width:${(n / max) * 100}%"></span></span>
+        <span class="sr-val">${n} 天</span></div>`;
+    }).join("");
+  }
+  $$("#logFilters .chip").forEach((chip) => {
+    chip.addEventListener("click", async () => {
+      $$("#logFilters .chip").forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      state.logFilter = chip.dataset.p || "";
+      await loadLogs();
+      renderLogs();
+    });
+  });
+
+  /* ============================================================
+     签到配置编辑器
+     ============================================================ */
+  function headersToText(h) {
+    return Object.entries(h || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
+  }
+
+  /* 分词：按 shell 引号规则切分，支持 ^ / \ 续行 */
+  function tokenizeCurl(text) {
+    const s = String(text || "")
+      .replace(/\r/g, "")
+      .replace(/\\\n/g, " ")
+      .replace(/\^\n/g, " ")
+      .replace(/\n/g, " ");
+    const out = [];
+    let cur = "", q = null, i = 0;
+    while (i < s.length) {
+      const c = s[i];
+      if (q) {
+        if (c === q) { q = null; i++; continue; }
+        if (c === "\\" && i + 1 < s.length) { cur += s[i + 1]; i += 2; continue; }
+        cur += c; i++; continue;
+      }
+      if (c === "'" || c === '"') { q = c; i++; continue; }
+      if (/\s/.test(c)) { if (cur) { out.push(cur); cur = ""; } i++; continue; }
+      cur += c; i++;
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  /** 把 "Copy as cURL" 的内容解析成 {url, method, headers, body} */
+  function parseCurlCommand(text) {
+    const tk = tokenizeCurl(text);
+    let url = "", method = "", body = "";
+    const headers = {};
+    for (let i = 0; i < tk.length; i++) {
+      const t = tk[i];
+      const low = t.toLowerCase();
+      if (low === "curl" || low === "curl.exe" || t.startsWith("-")) {
+        if (low === "-x" || low === "--request") { method = (tk[++i] || "").toUpperCase(); continue; }
+        if (low === "-h" || low === "--header") {
+          const h = tk[++i] || "";
+          const p = h.indexOf(":");
+          if (p > 0) headers[h.slice(0, p).trim()] = h.slice(p + 1).trim();
+          continue;
+        }
+        if (low === "-b" || low === "--cookie") { headers["Cookie"] = (tk[++i] || "").trim(); continue; }
+        if (low === "-d" || low === "--data" || low === "--data-raw" || low === "--data-binary" || low === "--data-urlencode") {
+          const v = tk[++i] || "";
+          body = body ? body + "&" + v : v;
+          if (!method) method = "POST";
+          continue;
+        }
+        // 其它 -X 形式或未知 flag
+        if (low === "--compressed" || low === "-s" || low === "-k" || low === "--insecure" || low === "-i" || low === "-v") continue;
+        continue;
+      }
+      if (/^https?:\/\//i.test(t) && !url) { url = t; continue; }
+    }
+    if (!method) method = body ? "POST" : "GET";
+    return { url, method, headers, body };
+  }
+  function textToHeaders(t) {
+    const out = {};
+    String(t || "").split("\n").forEach((line) => {
+      const i = line.indexOf(":");
+      if (i > 0) {
+        const k = line.slice(0, i).trim();
+        const v = line.slice(i + 1).trim();
+        if (k) out[k] = v;
+      }
+    });
+    return out;
+  }
+
+  /* 折叠容器高度过渡：open=true 展开到内容高，false 收回到 0。
+     展开结束后把 height 复位成 auto，这样内部内容变化（切换接口/浏览器模式、
+     出现报错提示）时高度不会卡死在旧值上。 */
+  function foldToggle(box, open) {
+    if (!box) return;
+    // 连点保护：先把上一轮挂的回调摘掉，否则「开→关」时上一轮的 transitionend
+    // 会在关闭动画结束时把 height 复位成 auto，等于又把面板顶开了。
+    if (box._foldDone) {
+      box.removeEventListener("transitionend", box._foldDone);
+      box._foldDone = null;
+    }
+    if (box._foldTimer) { clearTimeout(box._foldTimer); box._foldTimer = null; }
+    // 起点取实时渲染高度：过渡中连点也能从当前位置平滑接上，不会跳一下
+    const from = box.getBoundingClientRect().height;
+    box.style.height = "auto";              // 量内容真实高度
+    const target = box.offsetHeight;
+    box.style.height = from + "px";         // 回到起点
+    void box.offsetHeight;                  // 强制回流，让过渡有起点
+    if (!open) { box.style.height = "0px"; return; }
+    box.style.height = target + "px";
+    const done = (e) => {
+      if (e && e.target !== box) return;
+      box.style.height = "auto";            // 展开后复位，内容变化不会被旧高度截断
+      box.removeEventListener("transitionend", done);
+      box._foldDone = null;
+      if (box._foldTimer) { clearTimeout(box._foldTimer); box._foldTimer = null; }
+    };
+    box._foldDone = done;
+    box.addEventListener("transitionend", done);
+    // 兜底：某些情况下 transitionend 不触发（元素被移出视口/过渡被禁用），400ms 后强制复位
+    box._foldTimer = setTimeout(done, 420);
+  }
+
+  /**
+   * N2（BUGS-v2.1）：Keystore 密钥变更后的提示横幅。
+   *
+   * P1-1 只做到「不覆盖密文」，但界面照旧显示「未配置」，用户不知道要重新登录。
+   * lost=true  → 红黄横幅「系统密钥已变更，请重新填写凭据」；
+   * lost=false 但 cryptoOk=false → 说明加密一直失败、凭据正以明文落盘。
+   * 用户点「知道了」后本标签页内不再弹（sessionStorage 记住），但下次启动会再提醒一次
+   * —— 凭据丢了这件事不能永久静音。crypto_ok 的真值只由后端能力探测决定
+   * （BUGS-v2.63-293 P3），前端不写死。
+   */
+  const CREDS_TITLE_LOST = "系统密钥已变更，请重新填写凭据";
+  const CREDS_SUB_LOST = "本机加密密钥丢失（换机 / 清数据 / 移除锁屏密码都会导致），旧凭据已无法解密。为免覆盖仍完好的密文，程序保留了原值未删除 —— 重新登录或重填一次即可恢复。";
+  const CREDS_TITLE_PLAIN = "本机凭据未加密";
+  const CREDS_SUB_PLAIN = "系统密钥不可用，凭据正以明文保存在本机。功能不受影响，但建议检查设备的锁屏/安全设置后重新保存一次凭据。";
+
+  function showCredsAlert(lost, cryptoOk) {
+    const box = $("#credsAlert");
+    if (!box) return;
+    if (!lost && cryptoOk) { box.hidden = true; return; }
+    // 两种状态来回切换时必须重写文案 —— 只写 plain 那支的话，先 plain 后 lost
+    // 会残留「本机凭据未加密」的旧标题。
+    const tb = $("#credsAlert b");
+    const sub = $("#credsAlertSub");
+    if (tb) tb.textContent = lost ? CREDS_TITLE_LOST : CREDS_TITLE_PLAIN;
+    if (sub) sub.textContent = lost ? CREDS_SUB_LOST : CREDS_SUB_PLAIN;
+    if (sessionStorage.getItem("signhub_creds_alert_off") === "1") { box.hidden = true; return; }
+    box.hidden = false;
+  }
+
+  function bindCredsAlert() {
+    const btn = $("#credsAlertClose");
+    if (!btn || btn.dataset.bound) return;
+    btn.dataset.bound = "1";
+    btn.addEventListener("click", async () => {
+      const box = $("#credsAlert");
+      if (box) box.hidden = true;
+      sessionStorage.setItem("signhub_creds_alert_off", "1");
+      // P2 N4（BUGS-v2.3）：SecretBox.reset() 以前没有任何调用方 —— 用户点「知道了」
+      // 只是把横幅藏起来，crypto_ok 还是 false，下次 loadAll 又弹出来，只能等
+      // Keystore 恰好自己恢复。这里真的复位一次失败计数再刷横幅。
+      //
+      // BUGS-v2.63-293 P3：**不要**把 crypto_ok 写死成 true。它原来一写就盖掉了
+      // 后端/本机的能力探测结果 —— 用户点一次「知道了」，即使凭据仍是明文，
+      // /api/status 之后也永远报加密正常。以接口返回值为准（Android 是
+      // SecretBox.healthy()，电脑端是 vault.can_encrypt()），只保留「本页不再弹」
+      // 这个纯前端开关（sessionStorage），下次启动横幅会重新按真实能力判断。
+      try {
+        const res = await api("/api/crypto_reset", { method: "POST" });
+        if (state.status && res && typeof res.crypto_ok === "boolean") {
+          state.status.crypto_ok = res.crypto_ok;
+        }
+        refreshCredsAlert();
+      } catch (_) {}
+    });
+  }
+
+  /**
+   * 从 state 里重新计算横幅状态。
+   *
+   * P2R3（BUGS-v2.2）：以前 showCredsAlert 只在 loadAll() 里被调用一次，
