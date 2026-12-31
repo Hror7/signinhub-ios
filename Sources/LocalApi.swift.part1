@@ -1,0 +1,1793 @@
+import Foundation
+import CryptoKit
+
+// MARK: - LocalApi(对齐 LocalApi.kt,本地 HTTP API 路由 + 签到编排)
+//
+// Android 在 APK 内实现网页版依赖的 /api 接口,让内置网页(assets/web)无需改动即可运行。
+// 调用路径:网页 app.js 的 fetch 被 JS shim 接管 → SignHubApi.request() → 这里。
+// iOS 侧由 WebShell 的 WKWebView 桥(同步 JS → 后台 Task)驱动,返回 JSON 字符串。
+//
+// 路由顺序、method 校验(POST 才能触发签到/推送/refresh_totals,否则 405)、
+// /api/config 的异常降级 fallback、__http_status 500 兜底,全部逐条对齐 Kotlin。
+// Kotlin 侧的 try/catch 兜底在 Swift 里对应「所有内部函数都不抛异常」,
+// 仍在 handle() 末尾对 /api/config 做了同等的降级保护。
+
+/// 豆包 V2.75 起搁置:所有豆包分支跳过(常量保留,将来改回 true 即可恢复)。
+/// Kotlin 的完整实现(DoubaoWebCheckin.kt)未移植;iOS 侧给出等价的最小 stub。
+enum DoubaoWebCheckin {
+    static let ENABLED = false
+
+    /// 「Cookie 里有 sessionid 这一组」就是可信的就绪判据(豆包游客态一个 cookie 都拿不到)。
+    static func hasSession(_ cookie: String) -> Bool {
+        if cookie.isEmpty { return false }
+        for k in ["sessionid=", "sid_tt=", "uid_tt=", "sid_guard="] where cookie.contains(k) { return true }
+        return false
+    }
+
+    /// ENABLED=false 时所有调用方都不会走到这里;保留以维持 Kotlin 的调用形态。
+    static func run(_ cookie: String) async -> CheckinResult {
+        CheckinResult(provider: "doubao", status: "fail",
+                      message: "豆包已搁置（V2.75 起隐藏），不会参与签到")
+    }
+}
+
+// MARK: - 定时配置(对齐 LocalConfig data class;本地模式 SharedPreferences → SHKV)
+
+struct LocalConfig {
+    var schedulerEnabled: Bool = true
+    var schedulerTime: String = "08:30"
+    /// 随机浮动上限(分钟,0~240):实际执行 = 目标时间 + random(0..jitter)。0 表示不加浮动。
+    var schedulerJitter: Int = 30
+    /// 已排定的下次执行时刻(毫秒,0 = 未排)。V2.51 起「已排时刻」持久化,重排不重抽。
+    var nextPick: Int64 = 0
+    /// 网络类失败后的补签时刻(毫秒,0 = 没有补签)。同一天只补一次。
+    var retryAt: Int64 = 0
+}
+
+enum LocalConfigStore {
+    private static let PREF = "local_config"
+
+    static func load() -> LocalConfig {
+        let t = SHKV.getString(PREF, "time", "")
+        return LocalConfig(
+            schedulerEnabled: SHKV.getBool(PREF, "enabled", true),
+            schedulerTime: t.isEmpty ? "08:30" : t,
+            schedulerJitter: min(max(SHKV.getInt(PREF, "jitter", 30), 0), 240),
+            nextPick: SHKV.getLong(PREF, "next_pick", 0),
+            retryAt: SHKV.getLong(PREF, "retry_at", 0))
+    }
+
+    static func save(_ c: LocalConfig) {
+        SHKV.setBool(PREF, "enabled", c.schedulerEnabled)
+        SHKV.setString(PREF, "time", c.schedulerTime)
+        SHKV.setInt(PREF, "jitter", min(max(c.schedulerJitter, 0), 240))
+        SHKV.setLong(PREF, "next_pick", c.nextPick)
+        SHKV.setLong(PREF, "retry_at", c.retryAt)
+    }
+}
+
+// MARK: - LocalApi
+
+final class LocalApi {
+
+    // 必须复用同一份 HistoryStore(对应 Kotlin 的 by lazy 修正:status() 一次不要 new 十几个)
+    private let store: HistoryStore
+
+    init(store: HistoryStore) {
+        self.store = store
+        // 口径升级:丢掉按「活动累计发放」写下的旧积分缓存
+        migrateTotalCache()
+        // 一次性把历史设备号修成「按账号凭据确定性派生」(用户 m12150,v2.6)。
+        // 多账号列表:已有合法号一律保留(用户手填的真实机器号最可靠),空/非法才按凭据重算。
+        migrateTraeDevices()
+        // 主账号自己的设备号同理:空/非法就按它的 session/token 派生一个并写回。
+        let s0 = SettingsStore.load()
+        if !TraeDeviceId.isValid(s0.traeDeviceId) {
+            let seed = s0.traeSession.isEmpty ? s0.traeToken : s0.traeSession
+            if !seed.isEmpty {
+                var ns = s0
+                ns.traeDeviceId = TraeDeviceId.derive(seed)
+                SettingsStore.save(ns)
+            }
+        }
+        // V2.78:把主账号与多账号列表里「同一个上游 Trae 号」的条目合并掉,
+        // 顺便用新鲜那份凭据救活主账号。
+        collapseMainTrae()
+    }
+
+    /// Trae 设备号(嵌套私有,等价 Kotlin 的 DeviceId,避免与其它模块同名冲突)
+    private enum TraeDeviceId {
+        /// 随机 16 位数字(仅在既无凭据可派生、用户也没手填时兜底)。
+        static func generate() -> String {
+            let t = String(Int64(Date().timeIntervalSince1970 * 1000))
+            let rnd = String(Int.random(in: 100000...999999))
+            var s = String((t + rnd).filter { $0.isASCII && $0.isNumber })
+            if s.count < 16 { s = String(repeating: "0", count: 16 - s.count) + s }
+            return String(s.suffix(16))
+        }
+
+        /// 是否「看起来合法」:纯数字且不短于 6 位。
+        static func isValid(_ v: String) -> Bool {
+            let d = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            return d.count >= 6 && !d.isEmpty && d.allSatisfy { $0.isASCII && $0.isNumber }
+        }
+
+        /// 由账号凭据确定性派生 16 位数字设备号(SHA-256 前 8 字节 → 十进制数字串,截/补到 16 位)。
+        /// 同一 seed 永远同一结果:重装、换机、隔多久都不会让服务端看到一台新设备。
+        static func derive(_ seed: String) -> String {
+            let src = seed.trimmingCharacters(in: .whitespacesAndNewlines)
+            if src.isEmpty { return generate() }
+            let d = SHA256.hash(data: Data(("signhub-tre-dev:" + src).utf8))
+            var num = ""
+            for b in d.prefix(8) { num += String(format: "%02d", Int(b) & 0xFF) }
+            if num.count < 16 { num = String(repeating: "0", count: 16 - num.count) + num }
+            return String(num.suffix(16))
+        }
+    }
+
+    /// 多账号列表的设备号迁移(等价 Kotlin TraeAccountStore.migrateDevices):
+    /// 已有合法号一律保留、绝不重算 —— 设备号唯一正确语义是「一次写定、终身不变」。
+    private func migrateTraeDevices() {
+        var list = TraeAccountStore.all()
+        if list.isEmpty { return }
+        var changed = 0
+        for i in list.indices {
+            if TraeDeviceId.isValid(list[i].deviceId) { continue }
+            let seed = list[i].session.isEmpty ? list[i].token : list[i].session
+            if seed.isEmpty { continue }
+            let derived = TraeDeviceId.derive(seed)
+            if !derived.isEmpty {
+                list[i].deviceId = derived
+                changed += 1
+            }
+        }
+        if changed > 0 { TraeAccountStore.save(list) }
+    }
+
+    /// V2.78:合并「主账号 + 列表里同一个 uid 的 Trae 条目」。
+    /// ① 列表里 uid 与主账号相同的条目 = 同一个号 → 一律从列表移除;
+    /// ② 若主账号凭据已失效,把列表里最新鲜那份凭据接过来写回主账号;
+    /// ③ 设备号沿用主账号已有的合法号。
+    /// uid 取不到时什么都不做 —— 判不了就别乱合并(漏签比多签更严重)。
+    private func collapseMainTrae() {
+        let s0 = SettingsStore.load()
+        let mainUid = s0.traeToken.count >= 10 ? LocalCheckin.jwtUid(s0.traeToken) : ""
+        if mainUid.isEmpty { return }
+        let all = TraeAccountStore.all()
+        let same = all.filter { !$0.uid.isEmpty && $0.uid == mainUid }
+        if same.isEmpty { return }
+
+        let now = Int64(Date().timeIntervalSince1970)
+        let mainExp = LocalCheckin.jwtExpiresAt(s0.traeToken)
+        let mainAlive = !s0.traeSession.isEmpty || (mainExp > 0 && mainExp > now + 60)
+
+        // 挑一份最新鲜的凭据:优先「有 session 的」,其次 token 剩余有效期最长的(同分取先出现的)
+        let donors = same.filter { !$0.token.isEmpty || !$0.session.isEmpty }
+        func score(_ a: TraeAccount) -> Int64 { a.session.isEmpty ? LocalCheckin.jwtExpiresAt(a.token) : Int64.max }
+        var donor: TraeAccount?
+        for d in donors {
+            if donor == nil || score(d) > score(donor!) { donor = d }
+        }
+
+        // 只在「主账号凭据已失效」时才接管 donor —— 主账号还活着就说明它能自己签,不覆盖。
+        if !mainAlive, let d = donor {
+            var ns = s0
+            if !d.token.isEmpty { ns.traeToken = d.token }
+            if !d.session.isEmpty { ns.traeSession = d.session }
+            SettingsStore.save(ns)
+        }
+        // 与主账号是同一个上游号 → 一律移除(凭据已在上面按需接走,移除不会丢凭据)。
+        for a in same { TraeAccountStore.remove(a.id) }
+    }
+
+    // ── 并行执行(Kotlin 线程池的 async/await 等价物) ─────────────────────
+    //
+    // 各家服务互相独立,串行等就是白白排队。Kotlin 用 8 线程池 + 共享批次预算;
+    // Swift 用 TaskGroup 同等并行:全部任务同时起跑,单个任务按 timeoutSec 上限守护,
+    // 整批(parallel)再共享 BATCH_BUDGET 截止时刻。池里的任务只做网络请求,
+    // 不碰 SQLite / UserDefaults —— 写库全部回到调用方(await 之后)串行做。
+
+    static let TASK_TIMEOUT_SEC = 60
+
+    /// 一批任务的总时限(秒)。六路请求共享一个截止时刻,而不是各自干等 60 秒。
+    static let BATCH_BUDGET_SEC = 42
+
+    /// 北京时区的今天(yyyy-MM-dd),供 Worker 等场景复用。
+    static func todayStatic() -> String { LocalEnv.today() }
+
+    // MARK: 路由入口
+
+    func handle(_ method: String, _ rawPath: String, _ body: String) async -> String {
+        let qIdx = rawPath.firstIndex(of: "?")
+        let path = qIdx.map { String(rawPath[..< $0]) } ?? rawPath
+        let query = qIdx.map { String(rawPath[rawPath.index(after: $0)...]) } ?? ""
+
+        let out = await route(method, path, query, body)
+        // Kotlin 在这里 catch 所有异常:/api/config 失败时降级到 configFallback,
+        // 其余变 {"error":...,"__http_status":500}。Swift 侧内部函数不抛异常,
+        // 但序列化万一失败会得到空串/"null",做同等的兜底。
+        if out.isEmpty || out == "null" {
+            if path == "/api/config" { return configFallback("unknown") }
+            return "{\"error\":" + JSONKit.quote("unknown") + ",\"__http_status\":500}"
+        }
+        return out
+    }
+
+    private func route(_ method: String, _ path: String, _ query: String, _ body: String) async -> String {
+        if path == "/api/ping" {
+            return "{\"ok\":true,\"local\":true,\"appVersion\":\"\(LocalEnv.VERSION_NAME)\",\"versionCode\":\(LocalEnv.VERSION_CODE)}"
+        }
+        if path == "/api/status" { return status() }
+        if path == "/api/logs" { return logs(query) }
+        if path == "/api/stats" { return stats() }
+        // POST /api/config 必须排在 GET 之前:路由顺序求值,否则保存永远被只读分支吞掉
+        if method == "POST" && path == "/api/config" { return saveConfig(body) }
+        if path == "/api/config" { return config() }
+        // 重置某家的登录凭据(用户 m21385)。手机端凭据与电脑端 config.json 是两套存储,各清各的。
+        if method == "POST" && path == "/api/reset_creds" { return resetCreds(body) }
+        if path == "/api/doctor" { return doctor() }
+        // App 内本来就把推送日志写进 signhub_notify_log,直接复用 notifyHistory()
+        if path == "/api/notify_logs" { return notifyHistory() }
+        // 写操作必须校验 method:浏览器预取 / SW fetch / 地址栏直敲都不能真的跑一轮签到。
+        if method == "POST" && path == "/api/checkin/all" { return await checkinAll() }
+        if method == "POST" && path.hasPrefix("/api/checkin/") {
+            return await checkinOne(String(path.dropFirst("/api/checkin/".count)))
+        }
+        if method == "POST" && path.hasPrefix("/api/test/") {
+            return await checkinOne(String(path.dropFirst("/api/test/".count)), log: false)
+        }
+        if path == "/api/checkin/all" { return methodNotAllowed("POST") }
+        if path.hasPrefix("/api/checkin/") { return methodNotAllowed("POST") }
+        if path.hasPrefix("/api/test/") { return methodNotAllowed("POST") }
+        if path.hasPrefix("/api/probe/") { return probe(String(path.dropFirst("/api/probe/".count))) }
+        // 手机上读不到电脑客户端凭据:Qoder 的 auth.v1.dat 是 DPAPI+AES-GCM,MiniMax 在电脑用户目录里。
+        // 精确匹配两个已知 key,其余落到最后的 not found。
+        if path == "/api/local_creds/qoder" || path == "/api/local_creds/minimax" {
+            return "{\"ok\":false,\"error\":\"手机上读不到电脑客户端凭据：Qoder 请点「网页登录 Qoder」走官方授权，MiniMax 请点「网页登录 MiniMax」\"}"
+        }
+        // 推送:本地模式直接在 App 内发。测试推送同样会真打 webhook,必须校验 method。
+        if method == "POST" && path == "/api/test_notify" { return await testNotify(body) }
+        if path == "/api/test_notify" { return methodNotAllowed("POST") }
+        if path == "/api/notify_history" { return notifyHistory() }
+        // WorkBuddy 成长中心
+        if path == "/api/growth" { return await growth(needRefresh(query)) }
+        if method == "POST" && path == "/api/growth/room" { return await growthRunTasks() }
+        if method == "POST" && path == "/api/growth/claim" { return await growthClaimAll() }
+        if path == "/api/growth/daily" { return await growthDaily(needRefresh(query)) }
+        if method == "POST" && path == "/api/growth/daily/run" { return await growthRunDaily() }
+        // 积分资产 / 过期预警
+        if path == "/api/wb_assets" { return await wbAssets(needRefresh(query)) }
+        // 成长中心账号切换(用户 m14411):GET 列表,POST 切换
+        if method == "POST" && path == "/api/wb_accounts" { return setWbAccount(body) }
+        if path == "/api/wb_accounts" { return wbAccounts() }
+        if path == "/api/heat" { return await heat() }
+        // refresh_totals 会并发打多家上游并写库,是副作用操作,只接受 POST,GET 明确回 405。
+        if method == "POST" && path == "/api/refresh_totals" { return await refreshTotals() }
+        if path == "/api/refresh_totals" { return methodNotAllowed("POST") }
+        if path == "/api/auto_status" { return autoStatus() }
+        // P2 N4:前端「知道了」按钮复位加密失败计数,再刷新一次 crypto_ok。
+        if method == "POST" && path == "/api/crypto_reset" {
+            SecretBox.reset()
+            return JObject()
+                .put("ok", true)
+                .put("crypto_ok", SecretBox.healthy())
+                .put("failures", SecretBox.failures())
+                .toString()
+        }
+        if path == "/api/crypto_reset" { return methodNotAllowed("POST") }
+        if path == "/api/trae_probe" { return traeProbe() }
+        if path == "/api/trae_login" { return "{\"ok\":true,\"message\":\"请到设置里填 Cloud-IDE-Token\"}" }
+        return "{\"error\":\"not found\"}"
+    }
+
+    /// 写接口被 GET 打到时的统一响应(前端能看出「是方法错了」而不是「服务坏了」)。
+    private func methodNotAllowed(_ expect: String) -> String {
+        "{\"error\":\"method not allowed\",\"expect\":\"\(expect)\",\"__http_status\":405}"
+    }
+
+    /// /api/config 异常时的最小可用配置:各 provider 全 enabled、凭据留空。
+    /// 豆包 V2.75 起搁置:兜底配置里也不列,否则前端会多出一张点了就报错的空卡片。
+    private func configFallback(_ reason: String) -> String {
+        let providers = JObject()
+        var fams: [(String, String)] = [
+            ("workbuddy", "wb"),
+            ("traesolo", "trae"),
+            ("qoder", "qoder"),
+            ("minimax", "minimax"),
+            ("huawei", "huawei"),
+            ("zhipu", "zhipu"),
+            ("qianfan", "qianfan"),
+        ]
+        // 豆包 V2.75 起搁置(ENABLED=false):兜底配置里也不列。
+        if DoubaoWebCheckin.ENABLED { fams.append(("doubao", "doubao")) }
+        for (k, mode) in fams {
+            let p = JObject()
+                .put("enabled", true)
+                .put("mode", mode)
+            switch mode {
+            case "wb": p.put("wb", JObject().put("region", "cn").asDict)
+            case "trae": p.put("trae", JObject().put("region", "cn").asDict)
+            case "qoder": p.put("qoder", JObject().put("region", "cn").asDict)
+            case "minimax": p.put("minimax", JObject().asDict)
+            case "huawei": p.put("huawei", JObject().asDict)
+            case "doubao": p.put("doubao", JObject().asDict)
+            case "zhipu": p.put("zhipu", JObject().asDict)
+            case "qianfan": p.put("qianfan", JObject().asDict)
+            default: break
+            }
+            providers.put(k, p.asDict)
+        }
+        let lost = SettingsStore.load().credsLost
+        return JObject()
+            .put("providers", providers.asDict)
+            .put("degraded", true)
+            .put("error", reason)
+            .putObj("notify") { $0.put("enabled", false).put("kind", "wecom") }
+            .putObj("server") {
+                $0.put("local_mode", true)
+                    .put("creds_lost", lost)
+                    .put("crypto_ok", SecretBox.healthy())
+            }
+            .putObj("scheduler") {
+                $0.put("enabled", true).putArr("times") { $0.put("08:30") }
+                    .put("jitter_min", 30).put("timezone_offset_hours", 8)
+            }
+            .toString()
+    }
+
+    // ── 基础工具 ──────────────────────────────────────────────────────
+
+    private func today() -> String { LocalEnv.today() }
+
+    /// 读设置。Kotlin 侧 DataStore 并发读写会抛异常,重试 4 次回落默认值;
+    /// iOS 的 SettingsStore.load() 同步且不抛,直接读。
+    private func settings() -> AppSettings { SettingsStore.load() }
+
+    private func cfg() -> LocalConfig { LocalConfigStore.load() }
+
+    /// 查询串里带 refresh=1 时强制绕过缓存。
+    private func needRefresh(_ query: String) -> Bool {
+        query.range(of: #"(?:^|&)refresh=1"#, options: .regularExpression) != nil
+    }
+
+    /// 正则取第 1 个捕获组(Kotlin Regex.find().groupValues[1] 等价)。
+    private func reGroup(_ s: String, _ pattern: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+              m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: s) else { return nil }
+        return String(s[r])
+    }
+
+    // ── WorkBuddy 账号视图 ────────────────────────────────────────────
+
+    /// 取当前用于「成长中心 / 积分资产」的 WorkBuddy 账号。
+    /// 先看 WbAccountStore.currentId() 有没有「用户明确选中的账号」;
+    /// 没选过(空串)时保持老行为:主账号优先,否则多账号列表第一个。
+    private func wbAccount() -> WbAccount? {
+        let s = settings()
+        var main: WbAccount? = nil
+        if !s.wbToken.isEmpty {
+            main = WbAccount(
+                id: "default",
+                uid: s.wbUid,
+                nickname: "主账号",
+                enterpriseId: s.wbEnterpriseId,
+                accessToken: s.wbToken,
+                refreshToken: s.wbRefreshToken,
+                domain: s.wbDomain,
+                variant: s.wbGlobal ? "ai" : "cn")
+        }
+        let accs = WbAccountStore.all()
+        // ① 用户显式选中的账号优先(成长中心的「账号切换」写这里)
+        let picked = WbAccountStore.currentId()
+        if !picked.isEmpty {
+            if picked == "default", let m = main { return m }
+            if let hit = accs.first(where: { $0.id == picked && !$0.accessToken.isEmpty }) { return hit }
+            // 选中的账号被删了 / 凭据被清空:落回默认,别让成长中心一直报「未配置」
+            WbAccountStore.setCurrent("")
+        }
+        if let m = main { return m }
+        return accs.first { !$0.accessToken.isEmpty }
+    }
+
+    /// 成长中心的账号列表(含主账号,主账号恒排第一,id 固定 "default")+ 当前选中的那个。
+    private func wbAccounts() -> String {
+        let s = settings()
+        let accs = WbAccountStore.all()
+        let cur = WbAccountStore.currentId()
+        let arr = JArray()
+        // 主账号(设置页里那一组扁平字段)恒排第一,id 固定 "default"
+        if !s.wbToken.isEmpty {
+            arr.putObj {
+                $0.put("id", "default")
+                    .put("name", "主账号")
+                    .put("uid", s.wbUid)
+                    .put("current", cur.isEmpty || cur == "default")
+            }
+        }
+        for a in accs where !a.accessToken.isEmpty {
+            arr.putObj {
+                $0.put("id", a.id)
+                    .put("name", a.displayName)
+                    .put("uid", a.uid)
+                    .put("current", cur == a.id)
+            }
+        }
+        return JObject()
+            .put("ok", true)
+            .put("list", arr.asAny)
+            .put("current", cur)
+            .put("count", arr.length)
+            .toString()
+    }
+
+    /// 切换成长中心当前账号。body: {"id":"..."}
+    private func setWbAccount(_ body: String) -> String {
+        let o = JSONKit.parseObj(body) ?? [:]
+        let id = JSONKit.str(o["id"])
+        if id.isEmpty { return "{\"ok\":false,\"error\":\"缺少 id\"}" }
+        let accs = WbAccountStore.all()
+        let exists: Bool
+        if id == "default" {
+            exists = !settings().wbToken.isEmpty
+        } else {
+            exists = accs.contains(where: { $0.id == id && !$0.accessToken.isEmpty })
+        }
+        if !exists { return "{\"ok\":false,\"error\":\"账号不存在或凭据已清空\"}" }
+        WbAccountStore.setCurrent(id)
+        // 切换后缓存全部作废:成长中心的缓存键带 uid,换账号必须重新拉
+        let acc = wbAccount()
+        return JObject()
+            .put("ok", true)
+            .put("current", id)
+            .put("name", acc?.displayName ?? "")
+            .toString()
+    }
+
+    /// 单账号(设置里的 wbToken)在签到记录里的账号键。
+    /// 用 uid 而不是固定 "default":主账号与多账号列表里的同一个人应落到同一条记录。
+    private func wbAccountKey(_ s: AppSettings) -> String {
+        s.wbUid.isEmpty ? HistoryStore.DEFAULT_ACCOUNT : s.wbUid
+    }
+
+    /// 多账号列表里的这条,是不是就是设置里那个「主账号」?
+    /// uid 相同 → 同一人;否则 accessToken 完全相同 → 同一人。
+    /// 区域不同就是不同账号(workbuddy.ai 与 codebuddy.cn 是两套账号体系,uid 撞车完全可能)。
+    private func isSameAsMainAccount(_ acc: WbAccount, _ s: AppSettings) -> Bool {
+        if s.wbToken.isEmpty { return false }
+        let mainVariant = s.wbGlobal ? "ai" : "cn"
+        if acc.variant != mainVariant { return false }
+        if !s.wbUid.isEmpty && !acc.uid.isEmpty && s.wbUid == acc.uid { return true }
+        return acc.accessToken == s.wbToken
+    }
+
+    // ── Trae / Qoder / MiniMax / 华为 的「单账号 + 多账号」合并视图 ──────
+    // 三家原来的凭据只有设置里一组扁平字段(等于单账号)。这里把两者合并成
+    // 一个待签列表:主账号永远排第一、账号键用 DEFAULT_ACCOUNT,列表账号用自己的 id,
+    // 同一个人不重复签。判重取向与 WorkBuddy 一致:宁可多签一次,也不能漏签。
+
+    private func sameTrae(_ a: TraeAccount, _ b: TraeAccount) -> Bool {
+        // uid 优先(用户 m18704):token/session 每次重登都会换,JWT 里的 uid 不会变。
+        (!a.uid.isEmpty && a.uid == b.uid) ||
+        (!a.session.isEmpty && a.session == b.session) ||
+        (!a.token.isEmpty && a.token == b.token)
+    }
+
+    private func sameQoder(_ a: QoderAccount, _ b: QoderAccount) -> Bool {
+        (!a.refresh.isEmpty && a.refresh == b.refresh) ||
+        (!a.token.isEmpty && a.token == b.token) ||
+        (!a.uid.isEmpty && a.uid == b.uid)
+    }
+
+    private func sameMm(_ a: MmAccount, _ b: MmAccount) -> Bool {
+        (!a.token.isEmpty && a.token == b.token) ||
+        (!a.userId.isEmpty && a.userId == b.userId)
+    }
+
+    /// 主账号 + 多账号列表(去重)
+    private func traeList(_ s: AppSettings) -> [TraeAccount] {
+        var out: [TraeAccount] = []
+        if !s.traeToken.isEmpty || !s.traeSession.isEmpty {
+            out.append(TraeAccount(
+                id: HistoryStore.DEFAULT_ACCOUNT,
+                token: s.traeToken, session: s.traeSession,
+                deviceId: s.traeDeviceId, global: s.traeGlobal,
+                // 主账号也带上 JWT uid:列表里如果存着同一个号的另一枚 token,
+                // 只有 uid 能把它认出来并去重(用户 m18704)。
+                uid: s.traeToken.count >= 10 ? LocalCheckin.jwtUid(s.traeToken) : ""))
+        }
+        for acc in TraeAccountStore.all()
+        where (!acc.token.isEmpty || !acc.session.isEmpty) && !out.contains(where: { sameTrae($0, acc) }) {
+            out.append(acc)
+        }
+        return out
+    }
+
+    private func qoderList(_ s: AppSettings) -> [QoderAccount] {
+        var out: [QoderAccount] = []
+        if !s.qoderToken.isEmpty || !s.qoderRefresh.isEmpty {
+            out.append(QoderAccount(
+                id: HistoryStore.DEFAULT_ACCOUNT,
+                token: s.qoderToken, refresh: s.qoderRefresh,
+                uid: s.qoderUid, machineId: s.qoderMachineId,
+                region: s.qoderRegion.isEmpty ? "cn" : s.qoderRegion))
+        }
+        for acc in QoderAccountStore.all()
+        where (!acc.token.isEmpty || !acc.refresh.isEmpty) && !out.contains(where: { sameQoder($0, acc) }) {
+            out.append(acc)
+        }
+        return out
+    }
+
+    private func mmList(_ s: AppSettings) -> [MmAccount] {
+        var out: [MmAccount] = []
+        if !s.mmToken.isEmpty {
+            out.append(MmAccount(
+                id: HistoryStore.DEFAULT_ACCOUNT,
+                token: s.mmToken, userId: s.mmUserId, deviceId: s.mmDeviceId))
+        }
+        for acc in MmAccountStore.all()
+        where !acc.token.isEmpty && !out.contains(where: { sameMm($0, acc) }) {
+            out.append(acc)
+        }
+        return out
+    }
+
+    /// 华为码道账号列表(用户 m24258)。
+    /// 去重键是 HwAccount.identityOf(优先 agencyID),不是整条 Cookie
+    /// (BUGS-v2.48 P2:整条 Cookie 会随重登变,agencyID 才是身份)。
+    /// 主账号恒排第一(DEFAULT_ACCOUNT),多账号列表排其后。
+    private func hwList(_ s: AppSettings) -> [HwAccount] {
+        var out: [HwAccount] = []
+        var seen = Set<String>()
+        if !s.hwCookie.isEmpty {
+            out.append(HwAccount(id: HistoryStore.DEFAULT_ACCOUNT, cookie: s.hwCookie))
+            seen.insert(HwAccount.identityOf(s.hwCookie))
+        }
+        for a in HwAccountStore.all()
+        where !a.cookie.isEmpty && seen.insert(HwAccount.identityOf(a.cookie)).inserted {
+            out.append(a)
+        }
+        return out
+    }
+
+    /// 这份华为 Cookie 是否「能用」(BUGS-v2.46 P2):有会话名 **且** 没有被证实是未登录。
+    /// 真判据是 hwProbe,但它要打上游,不能放进 /api/status 的 25 秒轮询里;
+    /// 采集/验证那一刻的结论由 HwVerified 存下来,这里只读本地。
+    /// 没有结论(null)时按可用处理 —— 老版本账号没这条记录,升级后不能突然全变「未就绪」。
+    private func hwUsable(_ cookie: String) -> Bool { HwVerified.usable(cookie) }
+
+    /// 多账号签到的账号键:id 为空(老数据/解析异常)不能写出空 account_key,
+    /// 否则会和「主账号」那一行撞成同一条(UNIQUE(provider, day, account_key))。
+    private func acctKey(_ id: String) -> String {
+        id.isEmpty ? HistoryStore.DEFAULT_ACCOUNT : id
+    }
+
+    /// 一张卡对应一个「已配置的账号」。
+    /// 卡片以账号列表为准(用户 m16298):刚登录、今天还没签的账号也要立刻有卡。
+    private struct AcctRef {
+        var key: String
+        var label: String
+        var sub: String = ""
+    }
+
+    // ── /api/status ───────────────────────────────────────────────────
+
+    private func status() -> String {
+        let s = settings()
+        let c = cfg()
+        let day = today()
+        let recs = store.recordsOf(day)
+
+        let rows = JArray()
+
+        // WorkBuddy:单账号(设置里的 wbToken)或多账号列表任一有 token 即视为就绪
+        let wbAccs = WbAccountStore.all()
+        let wbMulti = wbAccs.filter { !$0.accessToken.isEmpty }.count
+        // 与 allDoneToday / checkinAll 共用同一判据(P3 N8,BUGS-v2.3)
+        let wbReady = isReady("workbuddy", s)
+        let wbIssues: [String] = wbReady ? [] : ["未登录：点「登录主账号」或「多账号管理」添加账号"]
+        // 卡片以账号列表为准(用户 m16298):主账号排第一,其后是列表里非主账号的多账号
+        var wbAcctRefs: [AcctRef] = []
+        if !s.wbToken.isEmpty {
+            // 国际版要显式标出来:两个站的账号体系互不相通(m19236)。
+            wbAcctRefs.append(AcctRef(key: wbAccountKey(s),
+                                      label: s.wbGlobal ? "主账号 · 国际版" : "主账号",
+                                      sub: "WorkBuddy"))
+        }
+        for a in wbAccs where !a.accessToken.isEmpty && !isSameAsMainAccount(a, s) {
+            let nm = a.displayName.isEmpty ? "账号 \(wbAcctRefs.count + 1)" : a.displayName
+            wbAcctRefs.append(AcctRef(key: acctKey(a.id),
+                                      label: a.variant == "ai" ? "\(nm) · 国际版" : nm,
+                                      sub: "WorkBuddy"))
+        }
+        rows.put(providerRow(
+            key: "workbuddy", label: "WorkBuddy", mode: "wb",
+            ready: wbReady, issues: wbIssues,
+            rec: recs["workbuddy"], day: day,
+            acctCount: max(1, wbMulti + (!s.wbToken.isEmpty ? 1 : 0)),
+            accts: wbAcctRefs).asDict)
+        // 积分还是未知(今天没签过 + 从没读到过)→ 后台补一次,不阻塞首页
+        if wbReady && cachedTotal("workbuddy") < 0 { backfillWbTotal(s) }
+
+        // Trae:token(约 8 小时)或 session(约 14 天,可自动续期)任一即可。
+        let traeAccs = traeList(s)
+        let traeHasAuth = traeAccs.contains { !$0.token.isEmpty || !$0.session.isEmpty }
+        let traeReady = isReady("traesolo", s)
+        var traeIssues: [String] = []
+        if !traeHasAuth {
+            traeIssues.append("缺少凭据：点「登录主账号」，或在设置里填 X-Cloudide-Session")
+        }
+        rows.put(providerRow(
+            key: "traesolo", label: "Trae Solo", mode: "trae",
+            ready: traeReady, issues: traeIssues,
+            rec: recs["traesolo"], day: day, acctCount: traeAccs.count,
+            accts: traeAccs.enumerated().map { i, a in
+                AcctRef(key: acctKey(a.id),
+                        label: a.displayName.isEmpty ? "账号 \(i + 1)" : a.displayName,
+                        sub: a.metaLine)
+            }).asDict)
+        // Trae 同样:积分未知就后台补一次(持有积分要单独查 ide_user_ent_usage)
+        if traeReady && cachedTotal("traesolo") < 0 { backfillTraeTotal(s) }
+
+        // Qoder CN:每日积分活动(dt- token 或 drt- refreshToken 都行)。
+        // 设备指纹 Cosy-MachineId 只是可选埋点字段;refreshToken(drt-)单独也能用。
+        let qdAccs = qoderList(s)
+        let qdReady = isReady("qoder", s)
+        var qdIssues: [String] = []
+        if !qdReady {
+            qdIssues.append("缺少凭据：填 dt- 的 accessToken，或 drt- 的 refreshToken（推荐，有效期一年）")
+        } else if qdAccs.allSatisfy({ $0.token.isEmpty }) {
+            qdIssues.append("只用 refreshToken（会自动续期）")
+        } else if qdAccs.allSatisfy({ $0.machineId.isEmpty }) {
+            qdIssues.append("未填设备指纹（选填，不影响签到）")
+        }
+        rows.put(providerRow(
+            key: "qoder", label: "Qoder CN", mode: "qoder",
+            ready: qdReady, issues: qdIssues,
+            rec: recs["qoder"], day: day, acctCount: qdAccs.count,
+            accts: qdAccs.enumerated().map { i, a in
+                AcctRef(key: acctKey(a.id),
+                        label: a.displayName.isEmpty ? "账号 \(i + 1)" : a.displayName,
+                        sub: a.metaLine)
+            }).asDict)
+
+        // MiniMax Code:user_id / device_id 不参与鉴权,只判 token。
+        let mmAccs = mmList(s)
+        let mmReady = isReady("minimax", s)
+        var mmIssues: [String] = []
+        if !mmReady {
+            mmIssues.append("缺少 accessToken：填 mmoat_ 开头的 token（电脑端登录 MiniMax Code 后可读）")
+        } else if mmAccs.allSatisfy({ $0.userId.isEmpty }) {
+            mmIssues.append("未填 user_id（选填，不影响签到）")
+        }
+        rows.put(providerRow(
+            key: "minimax", label: "MiniMax Code", mode: "minimax",
+            ready: mmReady, issues: mmIssues,
+            rec: recs["minimax"], day: day, acctCount: mmAccs.count,
+            accts: mmAccs.enumerated().map { i, a in
+                AcctRef(key: acctKey(a.id),
+                        label: a.displayName.isEmpty ? "账号 \(i + 1)" : a.displayName,
+                        sub: a.metaLine)
+            }).asDict)
+
+        // 华为码道:站内登录后采集 Cookie,纯 HTTP 签到。
+        // ready 只看「有没有 Cookie + 上次验证结论」,不为判活去打上游。
+        let hwAccs = hwList(s)
+        let hwUsableAccs = hwAccs.filter { hwUsable($0.cookie) }
+        let hwReady = !hwUsableAccs.isEmpty
+        var hwIssues: [String] = []
+        if hwAccs.isEmpty {
+            hwIssues.append("缺少华为会话 Cookie：点「登录华为码道」在站内登录一次即可自动采集")
+        } else if hwUsableAccs.isEmpty {
+            hwIssues.append("这份 Cookie 是未登录状态（华为对未登录访客也发匿名会话）：请重新登录一次")
+        }
+        var hwRow = providerRow(
+            key: "huawei", label: "华为码道", mode: "huawei",
+            ready: hwReady, issues: hwIssues,
+            rec: recs["huawei"], day: day, acctCount: hwAccs.count,
+            accts: hwAccs.enumerated().map { i, a in
+                AcctRef(
+                    key: a.id == HistoryStore.DEFAULT_ACCOUNT ? HistoryStore.DEFAULT_ACCOUNT : acctKey(a.id),
+                    label: hwAccs.count > 1 ? "账号 \(i + 1)" : "主账号",
+                    sub: "devcloud")
+            }).asDict
+        // 字段名保留 portal_ok(前端与电脑端都在读),语义已改为「积分能不能读」=「会话是否可用」。
+        hwRow["portal_ok"] = !hwUsableAccs.isEmpty
+        // V2.79:会话过期后能否自动续期(auth 域凭据在 = 能,全程不用输手机号)。
+        hwRow["auto_renew"] = !s.hwAuthCookie.isEmpty || hwAccs.contains { !$0.authCookie.isEmpty }
+        rows.put(hwRow)
+
+        // 智谱清言(V2.76):就绪判据必须用 ZhipuCheckin.hasSession(refresh token 存在且不是游客)。
+        // 刻意不真打上游:/api/status 每 25 秒跑一次,每次都 refresh 会白耗配额。
+        let zpReady = isReady("zhipu", s)
+        var zpIssues: [String] = []
+        if s.zpCookie.isEmpty {
+            zpIssues.append("缺少 Cookie：点「登录智谱清言」在站内登录一次即可自动采集")
+        } else if !zpReady {
+            zpIssues.append("这份 Cookie 是游客态（JWT 里 is_guest=true）：请重新登录一次")
+        }
+        rows.put(providerRow(
+            key: "zhipu", label: "智谱清言", mode: "zhipu",
+            ready: zpReady, issues: zpIssues,
+            rec: recs["zhipu"], day: day, acctCount: zpReady ? 1 : 0,
+            accts: zpReady
+                ? [AcctRef(key: HistoryStore.DEFAULT_ACCOUNT, label: "主账号", sub: "chatglm.cn")]
+                : []).asDict)
+
+        // 百度智能云 / 百度搭子 DuMate(V2.76):Cookie + csrftoken 纯 HTTP。
+        let qfReady = isReady("qianfan", s)
+        var qfIssues: [String] = []
+        if s.qfCookie.isEmpty {
+            qfIssues.append("缺少 Cookie：点「登录百度智能云」在站内登录一次即可自动采集")
+        } else if !qfReady {
+            qfIssues.append("Cookie 里没有 BDUSS / bce-user-info：这是游客态，请重新登录一次")
+        }
+        rows.put(providerRow(
+            key: "qianfan", label: "百度千帆", mode: "qianfan",
+            ready: qfReady, issues: qfIssues,
+            rec: recs["qianfan"], day: day, acctCount: qfReady ? 1 : 0,
+            accts: qfReady
+                ? [AcctRef(key: HistoryStore.DEFAULT_ACCOUNT, label: "主账号", sub: "bce.baidu.com")]
+                : []).asDict)
+
+        // 豆包(V2.66 重新接入;V2.75 起搁置,ENABLED=false 时整块跳过)。
+        if DoubaoWebCheckin.ENABLED {
+            let dbReady = !s.dbCookie.isEmpty && DoubaoWebCheckin.hasSession(s.dbCookie)
+            var dbIssues: [String] = []
+            if s.dbCookie.isEmpty {
+                dbIssues.append("缺少豆包 Cookie：点「登录豆包」在站内登录一次即可自动采集")
+            } else if !dbReady {
+                dbIssues.append("Cookie 里没找到 sessionid / sid_tt / uid_tt / sid_guard：请重新登录一次")
+            }
+            rows.put(providerRow(
+                key: "doubao", label: "豆包", mode: "doubao",
+                ready: dbReady, issues: dbIssues,
+                rec: recs["doubao"], day: day, acctCount: dbReady ? 1 : 0,
+                accts: dbReady
+                    ? [AcctRef(key: HistoryStore.DEFAULT_ACCOUNT, label: "主账号", sub: "doubao.com")]
+                    : []).asDict)
+        }
+
+        // 近 7 天:一次取完,避免 7 次独立查询(/api/status 每 25 秒跑一次)
+        var weekDays: [String] = []
+        for i in stride(from: 6, through: 0, by: -1) {
+            if let d = LocalEnv.cnCalendar.date(byAdding: .day, value: -i, to: Date()) {
+                weekDays.append(LocalEnv.dateStr(d))
+            }
+        }
+        let weekRecs = store.recordsOfDays(weekDays)
+        let week = JArray()
+        for ds in weekDays {
+            let r = weekRecs[ds] ?? [:]
+            let statuses = JObject()
+            var done = 0
+            var active = 0
+            for (k, v) in r {
+                let st = v.status
+                statuses.put(k, st)
+                // idle = 该服务当天只刷了余额、没签到,不算漏签也不计入分母
+                if st != "idle" {
+                    active += 1
+                    if st == "success" || st == "already" { done += 1 }
+                }
+            }
+            week.putObj {
+                $0.put("day", ds)
+                    .put("weekday", LocalEnv.weekdayChar(ds))
+                    .put("done", done)
+                    .put("total", active)
+                    .put("statuses", statuses.asDict)
+                    .put("ok", active > 0 && done == active)
+            }
+        }
+
+        let st = store.statsAll()
+        return JObject()
+            .put("day", day)
+            .put("providers", rows.asAny)
+            .put("creds_lost", s.credsLost)
+            .put("crypto_ok", SecretBox.healthy())
+            .putObj("scheduler") {
+                $0.put("enabled", c.schedulerEnabled)
+                    .putArr("times") { $0.put(c.schedulerTime) }
+                    .put("jitter_min", c.schedulerJitter)
+                    .put("timezone_offset_hours", 8)
+            }
+            .put("assets", assetsForCard().asDict)
+            .putObj("notify") {
+                let n = Notify.load()
+                $0.put("enabled", n.enabled)
+                    .put("kind", n.kind)
+                    .put("configured", !n.url.isEmpty)
+            }
+            .put("stats", st)
+            .put("week", week.asAny)
+            .put("streak", bestStreak(recs))
+            .put("local_mode", true)
+            .toString()
+    }
+
+    /// 积分资产卡:WorkBuddy 余额 + 将过期积分。
+    /// 只读缓存,缓存过期时由前端显式 /api/wb_assets?refresh=1 触发真实查询。
+    private func assetsForCard() -> JObject {
+        guard let acc = wbAccount() else {
+            return JObject().put("ok", false).put("error", "未配置 WorkBuddy")
+        }
+        guard let cached = WbAssets.loadCache("card_\(acc.uid)") else {
+            return JObject().put("ok", false).put("pending", true)
+        }
+        return JObject(cached)
+    }
+
+    private func providerRow(key: String, label: String, mode: String, ready: Bool,
+                             issues: [String], rec: HistoryStore.Rec?, day: String,
+                             acctCount: Int = 0, accts: [AcctRef] = []) -> JObject {
+        // 多账号明细(用户 m08264 第 ① 条):首页同一服务有 N 个账号时要出 N 张卡并堆叠。
+        // 主账号(account_key == "default")恒排第一 —— 它就是牌堆的头卡。
+        // (recordsOfProvider 按 id 升序,主账号提到最前用稳定排序保序。)
+        let acctRows = store.recordsOfProvider(day, key)
+            .enumerated()
+            .sorted { a, b in
+                let ka = a.element.accountKey == HistoryStore.DEFAULT_ACCOUNT ? 0 : 1
+                let kb = b.element.accountKey == HistoryStore.DEFAULT_ACCOUNT ? 0 : 1
+                return ka != kb ? ka < kb : a.offset < b.offset
+            }
+            .map { $0.element }
+        var byKey: [String: HistoryStore.Rec] = [:]
+        for r in acctRows { byKey[r.accountKey] = r }
+        let accounts = JArray()
+
+        // 以「已配置的账号列表」为准(用户 m16298);记录只用来填状态和积分。
+        if !accts.isEmpty {
+            for (i, a) in accts.enumerated() {
+                let r = byKey[a.key]
+                accounts.putObj {
+                    $0.put("account_key", a.key)
+                        // 昵称优先,取不到才退回「账号 N」(用户 m16091)
+                        .put("label", a.label.isEmpty ? "账号 \(i + 1)" : a.label)
+                    if !a.sub.isEmpty { $0.put("sub", a.sub) }
+                    $0.put("status", r?.status ?? "idle")
+                        .put("message", r?.message ?? "今日尚未执行")
+                        .put("points", r?.points ?? "")
+                        .put("total_points", r != nil && r!.totalPoints >= 0 ? r!.totalPoints : jnull)
+                        .put("used_points", r != nil && r!.usedPoints >= 0 ? r!.usedPoints : jnull)
+                }
+            }
+        } else if !acctRows.isEmpty {
+            for (i, r) in acctRows.enumerated() {
+                accounts.putObj {
+                    $0.put("account_key", r.accountKey)
+                        // 头卡也标「账号 1」,与后面几张完全一致,只靠编号区分(用户 m08666)
+                        .put("label", "账号 \(i + 1)")
+                        .put("status", r.status)
+                        .put("message", r.message)
+                        .put("points", r.points)
+                        .put("total_points", r.totalPoints >= 0 ? r.totalPoints : jnull)
+                        .put("used_points", r.usedPoints >= 0 ? r.usedPoints : jnull)
+                }
+            }
+        } else if acctCount > 0 {
+            // 今天还没签过、又拿不到账号列表:先按「待签」占位
+            for i in 0..<acctCount {
+                accounts.putObj {
+                    $0.put("account_key", i == 0 ? HistoryStore.DEFAULT_ACCOUNT : "pending_\(i)")
+                        .put("label", "账号 \(i + 1)")
+                        .put("status", "idle")
+                        .put("message", "今日尚未执行")
+                        .put("points", "")
+                        .putNull("total_points")
+                        .putNull("used_points")
+                }
+            }
+        }
+        let msg: String
+        if let r = rec, r.status == "fail", !ready {
+            msg = "未配置：请到设置填写后重试"
+        } else if let r = rec {
+            msg = r.message
+        } else if !ready {
+            // 重置凭据后当天记录已删、凭据也没了:直说「未配置」(用户 m06802)。
+            msg = "未配置：请到设置填写后重试"
+        } else {
+            msg = "今日尚未执行"
+        }
+        // 账号持有积分:优先当天签到结果;否则用上次缓存的读数(跨天仍可显示)。
+        // 只展示**主账号**的数,多账号不求和(用户 m13804)。
+        let cached = cachedTotal(key)
+        // 「主账号那行」的定位(用户 m18105):先按 accts 的第一个,再退回 DEFAULT_ACCOUNT。
+        // WorkBuddy 主账号的 account_key 是 uid,永远不等于 "default",只按 "default" 找不够。
+        let mainRow: HistoryStore.Rec? = {
+            if let mk = accts.first?.key, let hit = acctRows.first(where: { $0.accountKey == mk }) { return hit }
+            if let hit = acctRows.first(where: { $0.accountKey == HistoryStore.DEFAULT_ACCOUNT }) { return hit }
+            return acctRows.first
+        }()
+        let total: Int
+        if let mr = mainRow, mr.totalPoints >= 0 { total = mr.totalPoints }
+        else if let r = rec, r.totalPoints >= 0 { total = r.totalPoints }
+        else if cached >= 0 { total = cached }
+        else { total = -1 }
+        // 只有「拿不到账号维度」时才用 rec 回写缓存(用户 m18105)。
+        if accts.isEmpty, let r = rec, r.totalPoints >= 0, r.totalPoints != cached {
+            cacheTotal(key, r.totalPoints)
+        }
+        let o = JObject()
+            .put("key", key).put("label", label)
+            .put("enabled", true).put("mode", mode)
+            .put("dry_run", false)
+            .put("ready", ready)
+            .put("issues", issues)
+            .put("status", rec?.status ?? "idle")
+            .put("message", msg)
+            .put("points", rec?.points ?? "")
+            .put("time", rec?.time ?? "")
+            .put("total_points", total >= 0 ? total : jnull)
+        // 累计已用:与 total_points 同口径,多账号时只取主账号那一个,不做求和(用户 m13804)
+        let used: Int
+        if let mr = mainRow, mr.usedPoints >= 0 { used = mr.usedPoints }
+        else if let r = rec, r.usedPoints >= 0 { used = r.usedPoints }
+        else { used = cachedUsed(key) }
+        o.put("used_points", used >= 0 ? used : jnull)
+        // 上游自己给的连续天数:有就透出,前端优先用它(本地 streak 只算「三服务全签」)。
+        // P3-4:多账号时对 accounts 取最大值,不用「最差那条」的天数。
+        let sd: Int
+        if !acctRows.isEmpty {
+            sd = acctRows.map { $0.streakDays }.filter { $0 >= 0 }.max() ?? -1
+        } else {
+            sd = rec?.streakDays ?? -1
+        }
+        o.put("streak_days", sd >= 0 ? sd : jnull)
+        o.put("accounts", accounts.asAny)
+        return o
+    }
+
+    /// 首页顶部的连续天数:优先取上游真实天数(WB 的 streak_days),没有才回退本地统计。
+    private func bestStreak(_ recs: [String: HistoryStore.Rec]) -> Int {
+        let fromUpstream = recs.values.map { $0.streakDays }.filter { $0 > 0 }.max()
+        if let v = fromUpstream { return v }
+        return store.streak()
+    }
+
+    // ── 账号持有积分缓存(SharedPreferences → SHKV,per provider) ──────
+    /// 缓存版本:口径一改就 +1,旧缓存自动作废。
+    /// v2 = 从「活动累计发放 total_credits」改成「余额接口逐包 min() 求和」。
+    private static let TOTAL_CACHE_VER = 2
+    /// 积分补数的失败退避(P2-4):失败后 5 分钟内不再重试。
+    private static let BACKFILL_BACKOFF_MS: Int64 = 5 * 60 * 1000
+
+    private let wbBackfilling = LockedBox(false)
+    private let wbBackfillFailAt = LockedBox(Int64(0))
+    private let traeBackfilling = LockedBox(false)
+    private let traeBackfillFailAt = LockedBox(Int64(0))
+
+    private func cachedTotal(_ key: String) -> Int {
+        if SHKV.getInt("signhub_totals", "__ver", 0) != LocalApi.TOTAL_CACHE_VER { return -1 }
+        return SHKV.getInt("signhub_totals", key, -1)
+    }
+
+    private func cacheTotal(_ key: String, _ v: Int) {
+        SHKV.setInt("signhub_totals", key, v)
+        SHKV.setInt("signhub_totals", "__ver", LocalApi.TOTAL_CACHE_VER)
+    }
+
+    /// 重置凭据时把该家的余额/已用缓存清掉,否则首页卡片继续显示上一个账号的数字。
+    private func clearCachedTotal(_ key: String) {
+        SHKV.remove("signhub_totals", key)
+        SHKV.setInt("signhub_totals", "__ver", LocalApi.TOTAL_CACHE_VER)
+        SHKV.remove("signhub_used", key)
+    }
+
+    /// 累计已用缓存:与 total 分开一个文件,口径升级不必互相作废。
+    private func cachedUsed(_ key: String) -> Int {
+        SHKV.getInt("signhub_used", key, -1)
+    }
+
+    private func cacheUsed(_ key: String, _ v: Int) {
+        if v < 0 { return }
+        SHKV.setInt("signhub_used", key, v)
+    }
+
+    /// 迁移旧口径缓存:__ver 升到当前版本并清空所有 provider 的旧值。
+    private func migrateTotalCache() {
+        if SHKV.getInt("signhub_totals", "__ver", 0) == LocalApi.TOTAL_CACHE_VER { return }
+        SHKV.clear("signhub_totals")
+        SHKV.setInt("signhub_totals", "__ver", LocalApi.TOTAL_CACHE_VER)
+    }
+
+    /// 积分兜底补数(WorkBuddy):老版本记录里 total_points 是 -1,首页就会一直空着。
+    /// P2-4:必须加「进行中」标记 + 失败退避,否则 /api/status 每 25 秒就多一个线程打上游。
+    private func backfillWbTotal(_ s: AppSettings) {
+        if wbBackfilling.v { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if nowMs - wbBackfillFailAt.v < LocalApi.BACKFILL_BACKOFF_MS { return }
+        wbBackfilling.v = true
+        Task { [weak self] in
+            guard let self = self else { return }
+            var total = -1
+            if !s.wbToken.isEmpty {
+                let a = WbAccount(
+                    id: HistoryStore.DEFAULT_ACCOUNT, uid: s.wbUid, accessToken: s.wbToken,
+                    domain: s.wbDomain, enterpriseId: s.wbEnterpriseId,
+                    variant: s.wbGlobal ? "ai" : "cn")
+                total = await WbApi.fetchTotal(a)
+            }
+            // 缓存口径是「主账号自己」的读数(m13804 / m18105):
+            // 主账号读不到时才退回多账号求和,且绝不拿别的账号的数当主账号的数。
+            if total < 0 {
+                var sum = 0
+                var any = false
+                for a in WbAccountStore.all() where !a.accessToken.isEmpty {
+                    let v = a.totalPoints >= 0 ? a.totalPoints : await WbApi.fetchTotal(a)
+                    if v >= 0 { sum += v; any = true }
+                }
+                total = any && sum > 0 ? sum : -1
+            }
+            if total >= 0 {
+                self.cacheTotal("workbuddy", total)
+                self.wbBackfillFailAt.v = 0
+            } else {
+                self.wbBackfillFailAt.v = Int64(Date().timeIntervalSince1970 * 1000)
+            }
+            self.wbBackfilling.v = false
+        }
+    }
+
+    /// Trae 积分兜底补数:必须走 traeHeldAuto —— 只拿已保存的 token 查不行,
+    /// JWT 8 小时就过期,过期后接口直接 401。换到的新 token 就地落盘。
+    private func backfillTraeTotal(_ s: AppSettings) {
+        if traeBackfilling.v { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if nowMs - traeBackfillFailAt.v < LocalApi.BACKFILL_BACKOFF_MS { return }
+        traeBackfilling.v = true
+        Task { [weak self] in
+            guard let self = self else { return }
+            var renewed: String?
+            let v = await LocalCheckin.traeHeldAuto(
+                s.traeToken, s.traeDeviceId, s.traeGlobal, s.traeSession,
+                onRenewed: { fresh in renewed = fresh })
+            if v >= 0 {
+                self.cacheTotal("traesolo", v)
+                self.traeBackfillFailAt.v = 0
+            } else {
+                self.traeBackfillFailAt.v = Int64(Date().timeIntervalSince1970 * 1000)
+            }
+            if let fresh = renewed {
+                var ns = s
+                ns.traeToken = fresh
+                SettingsStore.save(ns)
+            }
+            self.traeBackfilling.v = false
+        }
+    }
+
+    // ── /api/logs ─────────────────────────────────────────────────────
+
+    private func logs(_ query: String) -> String {
+        // limit 必须夹取:?limit=999999 会把整张表拉出来再序列化,直接 OOM。
+        let raw = Int(reGroup(query, #"limit=(\d+)"#) ?? "") ?? 60
+        let limit = min(max(raw, 1), 500)
+        // provider 名里可能有数字和下划线(traesolo / workbuddy 目前没有,但别写死假设)
+        let provider = reGroup(query, #"provider=([a-z0-9_]+)"#)
+        let arr = JArray()
+        for r in store.recentLogs(limit) {
+            if let p = provider, r.provider != p { continue }
+            arr.putObj {
+                $0.put("id", r.id).put("provider", r.provider).put("day", r.day)
+                    // 本地库没有存 http_status / detail:改成 null 表示未知,不回假的 200。
+                    .put("status", r.status)
+                    .putNull("http_status")
+                    .put("message", r.message).put("points", r.points)
+                    .put("detail", "").put("created_at", r.time)
+            }
+        }
+        return JObject().put("logs", arr.asAny).toString()
+    }
+
+    // ── /api/stats ────────────────────────────────────────────────────
+
+    private func stats() -> String {
+        let all = store.recentLogs(2000)
+        var per: JSONDict = [:]
+        var monthDays: JSONDict = [:]
+        let month = String(today().prefix(7))
+        var seen = Set<String>()
+        for r in all {
+            var o = per[r.provider] as? JSONDict ?? [:]
+            o[r.status] = JSONKit.int(o[r.status], 0) + 1
+            per[r.provider] = o
+            if r.day.hasPrefix(month) && (r.status == "success" || r.status == "already") {
+                let k = "\(r.provider)|\(r.day)"
+                if seen.insert(k).inserted {
+                    monthDays[r.provider] = JSONKit.int(monthDays[r.provider], 0) + 1
+                }
+            }
+        }
+        return JObject()
+            .put("by_provider", per)
+            .put("month_done_days", monthDays)
+            .put("month", month)
+            .put("totals", store.statsAll())
+            .toString()
+    }
+
+    /// 凭据掩码:只回传「够认出来是哪一条」的前后几位。
+    /// 短值(≤6 位)也保留首尾各 1 位(P2-9):纯 "***" 会被 saveConfig 的跳过逻辑吞掉。
+    private func mask(_ v: String) -> String {
+        if v.isEmpty { return "" }
+        if v.count <= 6 { return String(v.prefix(1)) + "***" + String(v.suffix(1)) }
+        return String(v.prefix(3)) + "***" + String(v.suffix(2))
+    }
+
+    // ── /api/config ───────────────────────────────────────────────────
+
+    private func config() -> String {
+        let s = settings()
+        let c = cfg()
+        let providers = JObject()
+
+        providers.put("workbuddy", JObject()
+            .put("enabled", true).put("mode", "wb")
+            .put("wb", JObject()
+                .put("region", s.wbGlobal ? "global" : "cn")
+                .put("accessToken", mask(s.wbToken))
+                .put("uid", s.wbUid)
+                .put("domain", s.wbDomain)
+                .put("enterpriseId", s.wbEnterpriseId)
+                .asDict).asDict)
+
+        providers.put("traesolo", JObject()
+            .put("enabled", true).put("mode", "trae")
+            .put("trae", JObject()
+                .put("region", s.traeGlobal ? "global" : "cn")
+                .put("host", "")
+                .put("token", mask(s.traeToken))
+                .put("deviceId", s.traeDeviceId)
+                .put("session", mask(s.traeSession))
+                .asDict).asDict)
+
+        // 默认参与签到:凭据缺失时只是「未就绪」,不该显示成「已禁用」
+        providers.put("qoder", JObject()
+            .put("enabled", true)
+            .put("mode", "qoder")
+            .put("qoder", JObject()
+                .put("region", s.qoderRegion.isEmpty ? "cn" : s.qoderRegion)
+                .put("token", mask(s.qoderToken))
+                .put("refreshToken", mask(s.qoderRefresh))
+                .put("uid", s.qoderUid)
+                .put("machineId", s.qoderMachineId)
+                .put("proxy", "")
+                .asDict).asDict)
+
+        providers.put("minimax", JObject()
+            .put("enabled", true)
+            .put("mode", "minimax")
+            .put("minimax", JObject()
+                .put("accessToken", mask(s.mmToken))
+                .put("refreshToken", "")
+                .put("userId", s.mmUserId)
+                .put("deviceId", s.mmDeviceId)
+                .put("uuid", "")
+                .put("proxy", "")
+                .asDict).asDict)
+
+        providers.put("huawei", JObject()
+            .put("enabled", true)
+            .put("mode", "huawei")
+            .put("huawei", JObject()
+                .put("cookie", mask(s.hwCookie))
+                // portalCookie 保留字段但恒空:积分已改读签到同域接口,不需要门户会话。
+                .put("portalCookie", "")
+                // V2.79:auth 域 Cookie 存在与否 = 静默重登能否用。只回布尔,不回内容。
+                .put("authCookieReady", !s.hwAuthCookie.isEmpty)
+                .put("proxy", "")
+                .asDict).asDict)
+
+        // 豆包 V2.75 起搁置:配置里不返回豆包,前端 knownKeys 过滤后自然不画这张卡。
+        if DoubaoWebCheckin.ENABLED {
+            providers.put("doubao", JObject()
+                .put("enabled", true)
+                .put("mode", "doubao")
+                .put("doubao", JObject()
+                    .put("cookie", mask(s.dbCookie))
+                    .put("scene", s.dbScene)
+                    .put("proxy", "")
+                    .asDict).asDict)
+        }
+
+        // 智谱清言(V2.76):纯 HTTP,签名能本地算,不需要 WebView。
+        providers.put("zhipu", JObject()
+            .put("enabled", true)
+            .put("mode", "zhipu")
+            .put("zhipu", JObject()
+                .put("cookie", mask(s.zpCookie))
+                .put("deviceId", s.zpDeviceId)
+                .put("proxy", "")
+                .asDict).asDict)
+
+        // 百度智能云 / 百度搭子 DuMate(V2.76):Cookie + csrftoken。
+        providers.put("qianfan", JObject()
+            .put("enabled", true)
+            .put("mode", "qianfan")
+            .put("qianfan", JObject()
+                .put("cookie", mask(s.qfCookie))
+                .put("proxy", "")
+                .asDict).asDict)
+
+        let n = Notify.load()
+        return JObject()
+            .put("providers", providers.asDict)
+            .putObj("notify") {
+                $0.put("enabled", n.enabled)
+                    .put("kind", n.kind)
+                    // webhook_url 保持明文:设置页要把整条 URL 显示在输入框里供用户编辑。
+                    .put("webhook_url", n.url)
+                    // 密钥一律只回传掩码;saveConfig 见到 *** 会跳过,不会把掩码存回去
+                    .put("secret", mask(n.secret))
+                    .put("has_url", !n.url.isEmpty)
+            }
+            .putObj("server") {
+                $0.put("api_token", "").put("api_token_set", false).put("local_mode", true)
+                    .put("creds_lost", s.credsLost)
+                    .put("crypto_ok", SecretBox.healthy())
+            }
+            .putObj("scheduler") {
+                $0.put("enabled", c.schedulerEnabled)
+                    .putArr("times") { $0.put(c.schedulerTime) }
+                    .put("jitter_min", c.schedulerJitter)
+                    .put("timezone_offset_hours", 8)
+            }
+            .toString()
+    }
+
+    /// 网页版保存配置时回写本地凭据。
+    private func saveConfig(_ body: String) -> String {
+        guard let o = JSONKit.parseObj(body) else { return "{\"ok\":false}" }
+        let s = settings()
+        var ns = s
+
+        if let ps = o["providers"] as? JSONDict {
+            if let wb = (ps["workbuddy"] as? JSONDict)?["wb"] as? JSONDict {
+                ns.wbGlobal = JSONKit.str(wb["region"], "cn") == "global"
+                ns.wbUid = JSONKit.str(wb["uid"], ns.wbUid)
+                ns.wbDomain = JSONKit.str(wb["domain"], ns.wbDomain)
+                ns.wbEnterpriseId = JSONKit.str(wb["enterpriseId"], ns.wbEnterpriseId)
+                let t = JSONKit.str(wb["accessToken"])
+                if !t.isEmpty && !t.contains("***") { ns.wbToken = t }
+            }
+            if let tr = (ps["traesolo"] as? JSONDict)?["trae"] as? JSONDict {
+                ns.traeGlobal = JSONKit.str(tr["region"], "cn") == "global"
+                let t = JSONKit.str(tr["token"])
+                if !t.isEmpty && !t.contains("***") { ns.traeToken = t }
+                let d = JSONKit.str(tr["deviceId"])
+                if !d.isEmpty && !d.contains("***") { ns.traeDeviceId = d }
+                let sess = JSONKit.str(tr["session"])
+                if !sess.isEmpty && !sess.contains("***") { ns.traeSession = sess }
+            }
+            if let qd = (ps["qoder"] as? JSONDict)?["qoder"] as? JSONDict {
+                func pick(_ k: String, _ cur: String) -> String {
+                    let v = JSONKit.str(qd[k])
+                    return !v.isEmpty && !v.contains("***") ? v : cur
+                }
+                let r = JSONKit.str(qd["region"])
+                ns.qoderRegion = r.isEmpty ? ns.qoderRegion : r
+                ns.qoderToken = pick("token", ns.qoderToken)
+                ns.qoderRefresh = pick("refreshToken", ns.qoderRefresh)
+                ns.qoderUid = pick("uid", ns.qoderUid)
+                ns.qoderMachineId = pick("machineId", ns.qoderMachineId)
+            }
+            if let mm = (ps["minimax"] as? JSONDict)?["minimax"] as? JSONDict {
+                func pick(_ k: String, _ cur: String) -> String {
+                    let v = JSONKit.str(mm[k])
+                    return !v.isEmpty && !v.contains("***") ? v : cur
+                }
+                ns.mmToken = pick("accessToken", ns.mmToken)
+                ns.mmUserId = pick("userId", ns.mmUserId)
+                ns.mmDeviceId = pick("deviceId", ns.mmDeviceId)
+            }
+            if let hw = (ps["huawei"] as? JSONDict)?["huawei"] as? JSONDict {
+                func pick(_ k: String, _ cur: String) -> String {
+                    let v = JSONKit.str(hw[k])
+                    return !v.isEmpty && !v.contains("***") ? v : cur
+                }
+                ns.hwCookie = pick("cookie", ns.hwCookie)
+                ns.hwPortalCookie = pick("portalCookie", ns.hwPortalCookie)
+            }
+            if DoubaoWebCheckin.ENABLED {
+                if let db = (ps["doubao"] as? JSONDict)?["doubao"] as? JSONDict {
+                    func pick(_ k: String, _ cur: String) -> String {
+                        let v = JSONKit.str(db[k])
+                        return !v.isEmpty && !v.contains("***") ? v : cur
+                    }
+                    ns.dbCookie = pick("cookie", ns.dbCookie)
+                    ns.dbScene = pick("scene", ns.dbScene)
+                }
+            }
+            if let zp = (ps["zhipu"] as? JSONDict)?["zhipu"] as? JSONDict {
+                func pick(_ k: String, _ cur: String) -> String {
+                    let v = JSONKit.str(zp[k])
+                    return !v.isEmpty && !v.contains("***") ? v : cur
+                }
+                ns.zpCookie = pick("cookie", ns.zpCookie)
+                ns.zpDeviceId = pick("deviceId", ns.zpDeviceId)
+            }
+            if let qf = (ps["qianfan"] as? JSONDict)?["qianfan"] as? JSONDict {
+                func pick(_ k: String, _ cur: String) -> String {
+                    let v = JSONKit.str(qf[k])
+                    return !v.isEmpty && !v.contains("***") ? v : cur
+                }
+                ns.qfCookie = pick("cookie", ns.qfCookie)
+            }
+        }
+
+        if let sc = o["scheduler"] as? JSONDict {
+            let times = sc["times"] as? [Any]
+            let cur = cfg()
+            let t0 = (times?.isEmpty == false) ? JSONKit.str(times![0]) : cur.schedulerTime
+            let enabled = JSONKit.bool(sc["enabled"], true)
+            let jitter = min(max(JSONKit.int(sc["jitter_min"], cur.schedulerJitter), 0), 240)
+            LocalConfigStore.save(LocalConfig(schedulerEnabled: enabled, schedulerTime: t0,
+                                              schedulerJitter: jitter,
+                                              nextPick: cur.nextPick, retryAt: cur.retryAt))
+            // 关键:网页上点「保存定时」时真正排上后台自动签到
+            AutoCheckinScheduler.schedule(enabled, t0, jitter)
+        }
+
+        if let n = o["notify"] as? JSONDict {
+            let cur = Notify.load()
+            let url = JSONKit.str(n["webhook_url"])
+            let sec = JSONKit.str(n["secret"])
+            Notify.save(Notify.Cfg(
+                enabled: JSONKit.bool(n["enabled"], cur.enabled),
+                kind: Notify.normalize(JSONKit.str(n["kind"], cur.kind)),
+                // 掩码值(含 ***)不回写,避免把「已配置」覆盖成星号
+                url: !url.isEmpty && !url.contains("***") ? url : cur.url,
+                secret: !sec.isEmpty && !sec.contains("***") ? sec : cur.secret,
+                // P1R1(BUGS-v2.2):必须把 secretLost 透传下去,否则改个 webhook 地址
+                // 就会把磁盘上完好的密文覆盖掉。
+                secretLost: cur.secretLost))
+        }
+
+        SettingsStore.save(ns)
+        return "{\"ok\":true}"
+    }
+
+    /// 重置某家 provider 的登录凭据(用户 m21385)。
+    /// 前端一直用「掩码占位」表达「已保存」,saveConfig 里所有 pick() 都跳过含 *** 的值
+    /// —— 输入框清空再保存等于「什么都不改」,所以单开这个接口。
+    /// 只清凭据,保留 region / mode / proxy / deviceId 之类「怎么连」的偏好。
+    private func resetCreds(_ body: String) -> String {
+        let key = JSONKit.str((JSONKit.parseObj(body) ?? [:])["key"])
+        if key.isEmpty { return "{\"ok\":false,\"error\":\"missing key\"}" }
+        let s = settings()
+        var ns = s
+        var cleared: [String] = []
+        func had(_ v: String) -> Bool { !v.isEmpty }
+
+        switch key {
+        case "workbuddy":
+            if had(s.wbToken) { cleared.append("wb.accessToken") }
+            if had(s.wbRefreshToken) { cleared.append("wb.refreshToken") }
+            ns.wbToken = ""; ns.wbRefreshToken = ""; ns.wbUid = ""
+            ns.wbEnterpriseId = ""; ns.wbDomain = ""
+        case "traesolo":
+            if had(s.traeToken) { cleared.append("trae.token") }
+            if had(s.traeSession) { cleared.append("trae.session") }
+            if had(s.traeDeviceId) { cleared.append("trae.deviceId") }
+            ns.traeToken = ""; ns.traeSession = ""; ns.traeDeviceId = ""
+        case "qoder":
+            if had(s.qoderToken) { cleared.append("qoder.token") }
+            if had(s.qoderRefresh) { cleared.append("qoder.refreshToken") }
+            ns.qoderToken = ""; ns.qoderRefresh = ""; ns.qoderUid = ""; ns.qoderMachineId = ""
+        case "minimax":
+            if had(s.mmToken) { cleared.append("minimax.accessToken") }
+            ns.mmToken = ""; ns.mmUserId = ""; ns.mmDeviceId = ""
+        case "huawei":
+            if had(s.hwCookie) { cleared.append("huawei.cookie") }
+            if had(s.hwAuthCookie) { cleared.append("huawei.authCookie") }
+            // V2.79:auth 域 Cookie 也必须一起清 —— 它是「静默重登」的钥匙。
+            // 「今天已签」与 probe 结论只清主账号那一桶(按旧 Cookie 算 key),
+            // 不能 clearAll —— 那会把多账号的结论一起抹掉。
+            HwTodayMark.clear(s.hwCookie)
+            HwVerified.clear(s.hwCookie)
+            ns.hwCookie = ""; ns.hwAuthCookie = ""; ns.hwPortalCookie = ""
+        case "doubao":
+            if had(s.dbCookie) { cleared.append("doubao.cookie") }
+            ns.dbCookie = ""; ns.dbScene = ""
+        case "zhipu":
+            if had(s.zpCookie) { cleared.append("zhipu.cookie") }
+            ns.zpCookie = ""
+        case "qianfan":
+            if had(s.qfCookie) { cleared.append("qianfan.cookie") }
+            ns.qfCookie = ""
+        default:
+            return "{\"ok\":false,\"error\":\(JSONKit.quote("unknown provider:" + key))}"
+        }
+        // 积分缓存也要清,否则首页卡片继续显示上一个账号的数字。
+        clearCachedTotal(key)
+        // 当天的主账号记录也必须删(用户 m06802),只删主账号那一条。
+        // 主账号的 account_key 不一定是 "default":WorkBuddy 用的是 uid(wbAccountKey)。
+        let mainAcctKey = key == "workbuddy" ? wbAccountKey(s) : HistoryStore.DEFAULT_ACCOUNT
+        let deleted = store.deleteAccount(today(), key, accountKey: mainAcctKey)
+        SettingsStore.save(ns)
+        let arr = JArray()
+        for c in cleared { arr.put(c) }
+        return JObject()
+            .put("ok", true).put("key", key)
+            .put("cleared", arr.asAny).put("deleted", deleted)
+            .toString()
+    }
+
+    // ── /api/doctor ───────────────────────────────────────────────────
+
+    private func doctor() -> String {
+        let s = settings()
+        let arr = JArray()
+        let wbAccCount = WbAccountStore.all().filter { !$0.accessToken.isEmpty }.count
+        let wbIssues = JArray()
+        if s.wbToken.isEmpty && wbAccCount == 0 { wbIssues.put("缺少 accessToken") }
+        arr.putObj {
+            $0.put("key", "workbuddy").put("mode", "wb")
+                .put("ready", !s.wbToken.isEmpty || wbAccCount > 0)
+                .put("issues", wbIssues.asAny)
+        }
+        let trIssues = JArray()
+        if s.traeToken.isEmpty && s.traeSession.isEmpty { trIssues.put("缺少凭据：token 或 session") }
+        // 设备号缺失不算问题(V2.86):LocalCheckin.trae 内部会派生并落盘。
+        if s.traeDeviceId.isEmpty { trIssues.put("设备号留空，签到时自动派生") }
+        arr.putObj {
+            $0.put("key", "traesolo").put("mode", "trae")
+                .put("ready", !s.traeToken.isEmpty || !s.traeSession.isEmpty)
+                .put("issues", trIssues.asAny)
+        }
+        let qdIssues = JArray()
+        if s.qoderToken.isEmpty && s.qoderRefresh.isEmpty {
+            qdIssues.put("缺少凭据：dt- 的 accessToken 或 drt- 的 refreshToken")
+        } else if s.qoderToken.isEmpty {
+            qdIssues.put("只用 refreshToken（会自动续期）")
+        } else if s.qoderMachineId.isEmpty {
+            qdIssues.put("未填设备指纹（选填，不影响签到）")
+        }
+        arr.putObj {
+            $0.put("key", "qoder").put("mode", "qoder")
+                .put("ready", !s.qoderToken.isEmpty || !s.qoderRefresh.isEmpty)
+                .put("issues", qdIssues.asAny)
+        }
+        let mmIssues = JArray()
+        if s.mmToken.isEmpty {
+            mmIssues.put("缺少 accessToken（mmoat_ 开头）")
+        } else if s.mmUserId.isEmpty {
+            mmIssues.put("未填 user_id（选填，不影响签到）")
+        }
+        arr.putObj {
+            $0.put("key", "minimax").put("mode", "minimax")
+                .put("ready", !s.mmToken.isEmpty)
+                .put("issues", mmIssues.asAny)
+        }
+        return JObject().put("providers", arr.asAny).toString()
+    }
+
+    // ── /api/trae_probe 只读体检(纯本地凭据自检,不发网络请求)──────────
+    /// 字段契约来自网页 app.js 的 .f-trae-probe 处理器,少一个字段前端就少显示一行。
+    private func traeProbe() -> String {
+        let s = settings()
+        let tok = s.traeToken
+        let sess = s.traeSession
+        let dev = s.traeDeviceId
+        let exp = tok.isEmpty ? Int64(-1) : LocalCheckin.jwtExpiresAt(tok)
+        return JObject()
+            .put("session_ok", !sess.isEmpty)
+            .put("session_len", sess.count)
+            .put("token_ok", !tok.isEmpty)
+            .put("token_len", tok.count)
+            .put("token_exp", exp)
+            .put("device_id", dev)
+            .put("device_from", dev.isEmpty ? "" : "设置")
+            .toString()
+    }
+
+    // ── /api/probe/<key> 只读体检(纯本地凭据自检,不发网络请求)─────────
+    private func probe(_ key: String) -> String {
+        let s = settings()
+        let o: JObject
+        switch key {
+        case "qoder":
+            o = JObject()
+            let ok = !s.qoderToken.isEmpty || !s.qoderRefresh.isEmpty
+            o.put("reachable", ok)
+            o.put("auth_ok", ok)
+            o.put("region", s.qoderRegion.isEmpty ? "cn" : s.qoderRegion)
+            o.put("uid", s.qoderUid)
+            o.put("machine_id", s.qoderMachineId)
+            o.put("refresh_ok", !s.qoderRefresh.isEmpty)
+            let issues = JArray()
+            if !ok {
+                issues.put("缺少凭据：dt- 的 accessToken 或 drt- 的 refreshToken")
+            } else if s.qoderToken.isEmpty {
+                issues.put("只用 refreshToken（会自动续期）")
+            } else if s.qoderMachineId.isEmpty {
+                issues.put("未填设备指纹（选填，不影响签到）")
+            }
+            o.put("issues", issues.asAny)
+        case "minimax":
+            o = JObject()
+            o.put("reachable", !s.mmToken.isEmpty)
+            o.put("auth_ok", !s.mmToken.isEmpty)
+            o.put("user_id", s.mmUserId)
+            o.put("device_id", s.mmDeviceId)
+            let issues = JArray()
+            if s.mmToken.isEmpty { issues.put("缺少 accessToken（mmoat_ 开头）") }
+            if s.mmUserId.isEmpty { issues.put("未填 user_id（选填）") }
+            o.put("issues", issues.asAny)
+        case "huawei":
+            o = JObject()
+            let accs = hwList(s)
+            let main = accs.first { $0.id == HistoryStore.DEFAULT_ACCOUNT } ?? accs.first
+            let ck = main?.cookie ?? s.hwCookie
+            // 刻意不真打 hwProbe —— 探测接口会被前端「测试」按钮与部分轮询触发。
+            // 用 hwUsable 读「会话名 + 上次验证结论」,与首页就绪口径一致。
+            let ok = hwUsable(ck)
+            o.put("reachable", ok)
+            o.put("auth_ok", ok)
+            o.put("has_cftk", LocalCheckin.hwHasCftk(ck))
+            // V2.79:静默重登是否可用 —— auth 域凭据在就能在会话失效后自动换新。
+            o.put("auto_renew", !s.hwAuthCookie.isEmpty || accs.contains { !$0.authCookie.isEmpty })
+            o.put("accounts", accs.count)
+            // 积分接口与签到同域,会话可用即积分可读。
+            o.put("portal_ok", ok)
+            let issues = JArray()
+            if accs.isEmpty {
+                issues.put("缺少华为会话 Cookie：点「登录华为码道」在站内登录一次即可自动采集")
+            } else if !ok {
+                issues.put("这份 Cookie 是未登录状态（华为对未登录访客也发匿名会话）：请重新登录一次")
+            } else if !LocalCheckin.hwHasCftk(ck) {
+                issues.put("Cookie 里没有 CSRF 令牌（cftk），领取会被拒 —— 请重新登录一次完整采集")
+            }
+            // V2.79:没有 auth 域凭据时明确说清后果,排在最后一条。
+            if s.hwAuthCookie.isEmpty && !accs.contains(where: { !$0.authCookie.isEmpty }) {
+                issues.put("没有 auth.huaweicloud.com 的 Cookie：会话过期后无法自动续期，需要重新登录一次")
+            }
+            o.put("issues", issues.asAny)
+        case "doubao":
+            o = JObject()
+            let ck = s.dbCookie
+            let ok = !ck.isEmpty && DoubaoWebCheckin.hasSession(ck)
+            o.put("reachable", ok)
+            o.put("auth_ok", ok)
+            o.put("cookie_len", ck.count)
+            o.put("scene", s.dbScene)
+            o.put("enabled", DoubaoWebCheckin.ENABLED)
+            let issues = JArray()
+            if !DoubaoWebCheckin.ENABLED {
+                issues.put("豆包已搁置（V2.75 起隐藏），不会参与签到")
+            } else if ck.isEmpty {
+                issues.put("缺少豆包 Cookie：点「登录豆包」在站内登录一次即可自动采集")
+            } else if !ok {
+                issues.put("Cookie 里没找到 sessionid / sid_tt / uid_tt / sid_guard：请重新登录一次完整采集")
+            }
+            if s.dbScene.isEmpty { issues.put("还没探测过活动 scene（首次签到时自动试）") }
+            o.put("issues", issues.asAny)
+        case "zhipu":
+            o = JObject()
+            // 纯本地判据:hasSession = refresh token 存在且 JWT 里不是游客。
+            let ck = s.zpCookie
+            let ok = ZhipuCheckin.hasSession(ck)
+            o.put("reachable", ok)
+            o.put("auth_ok", ok)
+            o.put("cookie_len", ck.count)
+            o.put("device_id", ZhipuCheckin.deviceIdOf(ck, s.zpDeviceId))
+            o.put("uid", ZhipuCheckin.uidOf(ck))
+            let issues = JArray()
+            if ck.isEmpty {
+                issues.put("缺少 Cookie：点「登录智谱清言」在站内登录一次即可自动采集")
+            } else if !ok {
+                issues.put("这份 Cookie 是游客态（JWT 里 is_guest=true）：游客也有一套完整 token，请重新登录一次")
+            }
+            o.put("issues", issues.asAny)
+        case "qianfan":
+            o = JObject()
+            let ck = s.qfCookie
+            let ok = DumateCheckin.hasSession(ck)
+            o.put("reachable", ok)
+            o.put("auth_ok", ok)
+            o.put("cookie_len", ck.count)
+            o.put("csrf_len", DumateCheckin.csrfOf(ck).count)
+            let issues = JArray()
+            if ck.isEmpty {
+                issues.put("缺少 Cookie：点「登录百度智能云」在站内登录一次即可自动采集")
+            } else if !ok {
+                issues.put("Cookie 里没有 BDUSS / bce-user-info：这是游客态，请重新登录一次")
+            }
+            o.put("issues", issues.asAny)
+        default:
+            o = JObject().put("ok", false).put("error", "未知服务")
+        }
+        return o.toString()
+    }
+
+    // ── 签到执行 ──────────────────────────────────────────────────────
+
+    /// 今天是不是「所有已就绪的服务都已签完」。
+    /// 逐账号比对:行数 >= 应签账号数且全部 success/already。
+    /// (recordsOf 每 provider 只留一行,多账号场景必须逐行看,BUGS-v2.3 P1 N1。)
+    private func allDoneToday(_ s: AppSettings, _ day: String) -> Bool {
+        func allOkOf(_ key: String, _ expect: Int) -> Bool {
+            if expect <= 0 { return true }
+            let rows = store.recordsOfProvider(day, key)
+            if rows.count < expect { return false }   // 有账号今天压根没跑过
+            return rows.allSatisfy { $0.status == "success" || $0.status == "already" }
+        }
+
+        // 应签账号数必须与真正会发请求的数量一致(见 checkinAll 的 jobs 构造)。
+        let wbAccs = WbAccountStore.all()
+        let wbMain = s.wbToken.isEmpty ? 0 : 1
+        let wbMulti = wbAccs.filter { !$0.accessToken.isEmpty && !isSameAsMainAccount($0, s) }.count
+        let wbExpect = wbMain + wbMulti
+        let traeExpect = traeList(s).count
+        let qdExpect = qoderList(s).count
+        let mmExpect = mmList(s).count
+        // 应签数与 isReady / checkinAll 用同一个 hwUsable 口径(BUGS-v2.46 P2)。
+        let hwExpect = hwList(s).filter { hwUsable($0.cookie) }.count
+
+        var active = 0
+        if isReady("workbuddy", s) { active += 1; if !allOkOf("workbuddy", wbExpect) { return false } }
+        if isReady("traesolo", s) { active += 1; if !allOkOf("traesolo", traeExpect) { return false } }
+        if isReady("qoder", s) { active += 1; if !allOkOf("qoder", qdExpect) { return false } }
+        if isReady("minimax", s) { active += 1; if !allOkOf("minimax", mmExpect) { return false } }
+        if isReady("huawei", s) { active += 1; if !allOkOf("huawei", hwExpect) { return false } }
+        // 豆包 V2.75 起搁置:不参与「今天全签完」判定。
+        if DoubaoWebCheckin.ENABLED && isReady("doubao", s) { active += 1; if !allOkOf("doubao", 1) { return false } }
+        if isReady("zhipu", s) { active += 1; if !allOkOf("zhipu", 1) { return false } }
+        if isReady("qianfan", s) { active += 1; if !allOkOf("qianfan", 1) { return false } }
+        return active > 0
+    }
+
+    /// 某家「是否已配置到能签」的唯一判据。
+    /// status()、allDoneToday()、checkinAll() 三处统一走这里,避免口径漂移(P3 N8)。
+    private func isReady(_ key: String, _ s: AppSettings) -> Bool {
+        switch key {
+        case "workbuddy":
+            return !s.wbToken.isEmpty || WbAccountStore.all().contains { !$0.accessToken.isEmpty }
+        case "traesolo":
+            return traeList(s).contains { !$0.token.isEmpty || !$0.session.isEmpty }
+        case "qoder":
+            return qoderList(s).contains { !$0.token.isEmpty || !$0.refresh.isEmpty }
+        case "minimax":
+            return mmList(s).contains { !$0.token.isEmpty }
+        case "huawei":
+            return hwList(s).contains { hwUsable($0.cookie) }
+        // V2.75 起豆包搁置:ENABLED=false 时一律不算就绪,任何调用方都跳过它。
+        case "doubao":
+            return DoubaoWebCheckin.ENABLED && !s.dbCookie.isEmpty && DoubaoWebCheckin.hasSession(s.dbCookie)
+        case "zhipu":
+            return !s.zpCookie.isEmpty && ZhipuCheckin.hasSession(s.zpCookie)
+        case "qianfan":
+            return !s.qfCookie.isEmpty && DumateCheckin.hasSession(s.qfCookie)
+        default:
+            return false
+        }
+    }
+
+    // MARK: 一键全部签到
+
+    private func checkinAll() async -> String {
+        let s = settings()
+        let day = today()
+        // 今天已经全签完:直接回提示,不重复打上游(用户 m09631)。
+        if allDoneToday(s, day) {
+            let msg = "你今天已经完成全部签到啦！"
+            return JObject()
+                .put("trigger", "local")
+                .put("skipped", true)
+                .put("done", true)
+                .put("message", msg)
+                .put("results", JSONDict())
+                .put("summary", msg)
+                .toString()
+        }
+        var results: JSONDict = [:]
+        var wbList: [CheckinResult] = []
+
+        // 多账号列表:排除主账号(主账号单独签一次,列表里再有同一个人就是重复打接口)
+        let accs = WbAccountStore.all()
+        let multiAccs = accs.filter { !$0.accessToken.isEmpty && !isSameAsMainAccount($0, s) }
+
+        // ── 先把所有网络请求一次性发出去(并行),再回来串行落库 ──
+        var jobs: [() async -> Any?] = []
+
+        // 当天已经签完的账号(用户 m06895):命中时返回的是**原记录**,
+        // 积分/连续天数/文案全部照抄,不会把首页的「已签到 773」冲成「已签到」。
+        let doneToday = store.doneMap(day)
+        func doneOf(_ provider: String, _ accountKey: String) -> CheckinResult? {
+            doneToday[provider + "|" + (accountKey.isEmpty ? HistoryStore.DEFAULT_ACCOUNT : accountKey)]
+        }
+
+        // 续期凭据先收进这里,网络任务里绝不碰存储;落库段统一回写。
+        let traeRenewedMain = LockedBox<String?>(nil)
+        let traeRenewedAcc = LockedBox<[String: String]>([:])
+        let traeRenewedDev = LockedBox<[String: String]>([:])
+        let qdRenewed = LockedBox<[String: (String, String)]>([:])
+        let hwRenewed = LockedBox<[String: HwRenew.Renewed]>([:])
+        let zpRenewed = LockedBox<[String: String]>([:])
+
+        // 1) WorkBuddy 主账号
+        if !s.wbToken.isEmpty {
+            let wbKey0 = wbAccountKey(s)
+            if let wbDone = doneOf("workbuddy", wbKey0) {
+                jobs.append { wbDone }
+            } else {
+                jobs.append { [self] () -> Any? in
+                    await CheckinGate.run("workbuddy", wbKey0) {
+                        await WbAuth.runCheckin(s)
+                    }
+                }
+            }
+        } else {
+            jobs.append { () -> Any? in return nil }
+        }
+
+        // 2) WorkBuddy 多账号(每个账号一个任务)
+        // 网络任务里只做 HTTP(WbApi.checkin 内部会顺带刷新 token),
+        // 写 WbAccountStore 一律回到落库段串行做 —— 并发 read-modify-write 会互相覆盖丢账号。
+        for acc in multiAccs {
+            jobs.append { [self] () -> Any? in
+                if let done = doneOf("workbuddy", acc.id) { return WbJobResult(fresh: nil, r: done) }
+                do {
+                    var fresh: WbAccount?
+                    let r = await CheckinGate.run("workbuddy", acc.id) { () -> CheckinResult in
+                        let a = await WbApi.checkin(acc)
+                        fresh = a
+                        return CheckinResult(
+                            provider: "workbuddy",
+                            status: a.lastStatus.isEmpty ? "fail" : a.lastStatus,
+                            message: "\(a.displayName)：\(a.lastMessage)",
+                            totalPoints: a.totalPoints, streakDays: a.streakDays)
+                    }
+                    return WbJobResult(fresh: fresh, r: r)
+                } catch {
+                    return WbJobResult(fresh: nil, r: CheckinResult(
+                        provider: "workbuddy", status: "fail",
+                        message: "\(acc.displayName)：\(error.localizedDescription)"))
+                }
+            }
+        }
+
+        // 3) Trae —— 主账号 + 多账号列表,每个账号一个任务并行跑。
+        // status 查询不会触发 9074,只有 claim 会;claim 的全局节流收在 LocalCheckin 内部。
+        // 换到的新 token 不能就地写回(任务里不碰存储),先塞进 renewed 表,回落库段再落盘。
+        let traeAccs = traeList(s)
+        // Trae 那批 job 的起始下标(-1 = 没加)。超时放宽:claim 排队(节流间隔 3 秒),
+        // 账号多时最后几个要等 N×3 秒,统一 60 秒会把「还没轮到」误报成「上游超时」。
+        let traeJobStart = traeAccs.isEmpty ? -1 : jobs.count
+        for acc in traeAccs {
+            jobs.append { [self] () -> Any? in
+                if let done = doneOf("traesolo", acc.id) { return done }
+                return await CheckinGate.run("traesolo", acc.id) { () -> CheckinResult in
+                    await LocalCheckin.trae(
+                        acc.token, acc.deviceId, acc.global, acc.session,
+                        onRenewed: { fresh in
+                            if acc.id == HistoryStore.DEFAULT_ACCOUNT { traeRenewedMain.v = fresh }
+                            else { traeRenewedAcc.update { $0[acc.id] = fresh } }
+                        },
+                        // 9074 换设备号成功时也要落盘,否则下一轮还是旧号,白白多打一次上游
+                        onRenewedDevice: { fresh in traeRenewedDev.update { $0[acc.id] = fresh } })
+                }
+            }
+        }
+
+        // 4) Qoder CN —— token 或 refreshToken 有一个就签;设备指纹选填。
+        let qoderAccs = qoderList(s)
+        for acc in qoderAccs {
+            jobs.append { [self] () -> Any? in
+                if let done = doneOf("qoder", acc.id) { return done }
+                return await CheckinGate.run("qoder", acc.id) { () -> CheckinResult in
+                    await LocalCheckin.qoder(
+                        acc.region.isEmpty ? "cn" : acc.region, acc.token,
+                        acc.uid, acc.machineId, "", acc.refresh,
+                        onRenewed: { t, rf in qdRenewed.update { $0[acc.id] = (t, rf) } })
+                }
+            }
+        }
+
+        // 5) MiniMax Code
+        let mmAccs = mmList(s)
+        for acc in mmAccs {
