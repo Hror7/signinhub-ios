@@ -1,0 +1,329 @@
+/* ===== 设置页左上角返回（用户 m15092：齿轮进的是独立设置页，要有路回去）=====
+   必须挂在 .ab-inner 里（absolute 相对它），不能放 hero —— 放 hero 会被固定
+   导航栏整块盖住，指针事件到不了。 */
+.prefs-back{position:absolute;left:14px;top:50%;transform:translateY(-50%);
+  width:34px;height:34px;border-radius:50%;border:1px solid rgba(255,255,255,.22);
+  background:rgba(255,255,255,.14);color:#fff;display:grid;place-items:center;
+  cursor:pointer;z-index:6;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+  transition:transform .16s,background .2s}
+.prefs-back[hidden]{display:none}
+.prefs-back:active{transform:translateY(-50%) scale(.92);background:rgba(255,255,255,.26)}
+html[data-theme="light"] .prefs-back,html[data-theme="mint"] .prefs-back{
+  border-color:rgba(30,60,120,.16);background:rgba(255,255,255,.72);color:#22314f}
+html[data-theme="light"] .prefs-back:active,html[data-theme="mint"] .prefs-back:active{
+  background:rgba(255,255,255,.92)}
+
+/* ===== 积分资产多账号宫格（用户 m14411）=====
+   双击某张卡 → 只显示同一 AGENT 的账号卡；主网格隐藏，退出时恢复。 */
+.asset-multi{margin-top:2px}
+.asset-multi[hidden]{display:none}
+.am-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 0 9px}
+.am-title{font-size:12.5px;font-weight:800;color:var(--txt);letter-spacing:.2px}
+.am-exit{height:28px;padding:0 12px;border-radius:9px;border:1px solid var(--line);
+  background:var(--card2);color:var(--muted);font-size:11.5px;font-weight:700;cursor:pointer}
+.am-exit:active{transform:scale(.96)}
+.am-grid{grid-template-columns:repeat(auto-fill,minmax(104px,1fr))}
+.am-grid .asset-flip{height:66px}
+.am-grid .asset-num{font-size:21px}
+#assetGrid[hidden]{display:none}
+
+/* 进出宫格的过渡（用户 m16320）：
+   进入 —— 整个宫格淡入 + 从 96% 放大到 100% + 上浮 8px，卡片按 --am-i 逐个错峰
+   退出 —— 整体淡出 + 缩到 96% + 下沉 6px，240ms 后再换回主网格
+   回到主网格 —— 一次轻微上浮，让往返都有落点，不至于「闪一下」 */
+@keyframes amIn{0%{opacity:0;transform:translateY(8px) scale(.96)}
+  60%{opacity:1}100%{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes amCardIn{0%{opacity:0;transform:translateY(10px) scale(.9)}
+  100%{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes amOut{0%{opacity:1;transform:translateY(0) scale(1)}
+  100%{opacity:0;transform:translateY(6px) scale(.96)}}
+@keyframes amBack{0%{opacity:0;transform:translateY(6px) scale(.985)}
+  100%{opacity:1;transform:translateY(0) scale(1)}}
+.asset-multi.am-in{animation:amIn .28s cubic-bezier(.2,.9,.25,1) both}
+.asset-multi.am-in .am-grid .asset-card{animation:amCardIn .34s cubic-bezier(.2,.9,.25,1) both;
+  animation-delay:calc(var(--am-i,0) * 45ms)}
+.asset-multi.am-out{animation:amOut .24s cubic-bezier(.4,0,.7,1) both}
+#assetGrid.am-back{animation:amBack .26s cubic-bezier(.2,.9,.25,1) both}
+html.noanim .asset-multi.am-in,html.noanim .asset-multi.am-out,
+html.noanim .asset-multi.am-in .am-grid .asset-card,
+html.noanim #assetGrid.am-back{animation:none!important}
+
+/* ===== 成长中心账号切换（用户 m14411）===== */
+.growth-acct{display:flex;align-items:center;gap:8px;margin:2px 0 8px}
+.growth-acct-btn{flex:1;min-width:0;display:flex;align-items:center;gap:7px;height:36px;
+  padding:0 12px;border-radius:11px;border:1px solid var(--line);background:var(--card2);
+  color:var(--txt);font-size:12.5px;font-weight:700;cursor:pointer;transition:border-color .2s}
+.growth-acct-btn:active{transform:scale(.985)}
+.ga-dot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none;
+  box-shadow:0 0 0 3px rgba(55,214,122,.16)}
+.ga-name{flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.growth-acct-btn svg{flex:none;color:var(--muted)}
+.growth-acct-add{flex:none;height:36px;padding:0 13px;border-radius:11px;
+  border:1px solid var(--line);background:var(--card2);color:var(--muted);
+  font-size:12px;font-weight:700;cursor:pointer}
+.growth-acct-add:active{transform:scale(.96)}
+
+/* ===== 热力图说明与详情（用户 m14411：原来「看不懂」）===== */
+.hm-help{margin:0 0 9px;line-height:1.55}
+.hm-legend{flex-wrap:wrap;row-gap:5px}
+.hm-legend-txt{margin-left:6px;font-size:11px;opacity:.8}
+.heatmap .hm-cell{cursor:pointer}
+.hm-detail{margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--card2);
+  border:1px solid var(--line);font-size:12.5px;line-height:1.7}
+.hm-detail[hidden]{display:none}
+.hm-detail .hd-day{font-weight:800;color:var(--txt);margin-bottom:4px}
+.hm-detail .hd-row{display:flex;justify-content:space-between;gap:10px;color:var(--muted)}
+.hm-detail .hd-row b{color:var(--txt);font-weight:700}
+.hm-detail .hd-ok{color:var(--ok)}
+.hm-detail .hd-no{color:var(--danger,#ff6b81)}
+
+/* ===== Token 健康：未配置行可点击跳配置（用户 m14411）===== */
+.th-row{cursor:default}
+.th-row.clickable{cursor:pointer}
+.th-row.clickable:active{opacity:.72}
+.th-row.clickable .th-sub::after{content:" · 点此去配置 →";color:var(--brand);font-weight:700}
+/* 跳过去后高亮一下目标配置卡，让用户一眼看到跳到了哪 */
+.prov-card.flash{border-color:rgba(108,140,255,.72);box-shadow:0 0 0 2px rgba(108,140,255,.28),0 16px 34px -20px rgba(108,140,255,.6)}
+.prov-card{transition:border-color .25s,box-shadow .25s}
+
+/* ===== 设置页「使用说明」（用户 m24258：说明从配置卡搬到这里）
+   用户 m24951：默认收起，点卡片展开，样式与配置页的 .prov-card 完全一致
+   —— 所以这里只保留正文样式，卡片外壳直接复用 .prov-card / .prov-head / .prov-body。 ===== */
+.guide-card:first-child{margin-top:0}
+/* 标题、条数徽章、跳转按钮挤在 .pv-name 这一行里，跳转靠 margin-left:auto 顶到右边 */
+.guide-card .pv-gt{flex:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 「去配置 →」在标题里，做成按钮但不吃 .prov-head 的点击（JS 里 stopPropagation） */
+.guide-go{background:none;border:0;padding:0;margin:0 0 0 auto;flex:0 0 auto;
+  font-size:10.5px;font-weight:700;color:var(--brand);cursor:pointer;
+  -webkit-tap-highlight-color:transparent}
+.guide-go:active{opacity:.6}
+.guide-rows{margin:0;padding-left:19px;display:flex;flex-direction:column;gap:6px}
+.guide-rows li{font-size:11.5px;line-height:1.7;color:var(--muted);padding-left:2px}
+.guide-rows li::marker{color:var(--brand);font-weight:800;font-size:11.5px}
+.guide-rows li b{color:var(--txt);font-weight:700}
+.guide-rows code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;
+  background:rgba(120,140,200,.16);border-radius:4px;padding:1px 4px;color:var(--txt);
+  word-break:break-all}
+html[data-theme="light"] .guide-rows code{background:rgba(40,80,170,.1)}
+html[data-theme="mint"] .guide-rows code{background:rgba(10,120,90,.1)}
+/* 说明正文里的强调色（原来是 Android 注入块的内联样式，搬过来后要在这里定义） */
+.guide-rows .sh-ok{color:#25c281;font-weight:800}
+.guide-rows .sh-blue{color:#5b86ff;font-weight:800}
+html[data-theme="light"] .guide-rows .sh-ok{color:#0f9d6e}
+html[data-theme="light"] .guide-rows .sh-blue{color:#3a63d8}
+html[data-theme="mint"] .guide-rows .sh-ok{color:#0b8f6a}
+html[data-theme="mint"] .guide-rows .sh-blue{color:#2f6bd0}
+
+/* ===== 设置页「后台可靠性」（V2.51）
+   定时从 WorkManager 换成 AlarmManager 精确闹钟后，「准点」第一次真的可能失败，
+   而且失败对用户完全不可见 —— 这个面板把三项系统权限的真实状态摊开。
+   三态：ok（绿点，已就绪）/ bad（红点，未授权，有「去设置」）/ warn（黄点，无法查询，只能跳转让用户自己确认）。 ===== */
+#bgPanel .muted.small{margin:0 0 10px}
+.bg-row{display:flex;align-items:center;gap:10px;
+  background:var(--card2);border:1px solid var(--line);border-radius:13px;
+  padding:10px 12px;margin-bottom:8px}
+.bg-row:last-of-type{margin-bottom:0}
+.bg-dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.bg-row.ok .bg-dot{background:#25c281;box-shadow:0 0 0 3px rgba(37,194,129,.16)}
+.bg-row.bad .bg-dot{background:#ff6b81;box-shadow:0 0 0 3px rgba(255,107,129,.16)}
+.bg-row.warn .bg-dot{background:var(--warn,#ffb020);box-shadow:0 0 0 3px rgba(255,176,32,.16)}
+.bg-main{flex:1 1 auto;min-width:0}
+.bg-name{font-size:12.5px;font-weight:800;color:var(--txt);line-height:1.4}
+.bg-desc{font-size:11px;line-height:1.6;color:var(--muted);margin-top:2px}
+.bg-row.bad .bg-name{color:#ff8d9e}
+/* 按钮做成描边胶囊：这是「去系统设置」不是主操作，实心会把三行都变成行动号召 */
+.bg-btn{flex:0 0 auto;background:none;border:1px solid var(--line);border-radius:9px;
+  padding:5px 10px;font-size:11px;font-weight:700;color:var(--brand);
+  cursor:pointer;-webkit-tap-highlight-color:transparent;
+  transition:background .2s,border-color .2s}
+.bg-btn:active{background:rgba(120,140,200,.14)}
+html[data-theme="light"] .bg-row{background:linear-gradient(150deg,#ffffff,#f4f8ff);
+  border-color:rgba(30,60,120,.1)}
+html[data-theme="light"] .bg-row.bad .bg-name{color:#d8445c}
+html[data-theme="light"] .bg-btn{border-color:rgba(30,60,120,.16)}
+html[data-theme="mint"] .bg-row{background:linear-gradient(150deg,#ffffff,#f1faf5);
+  border-color:rgba(15,110,85,.1)}
+html[data-theme="mint"] .bg-row.bad .bg-name{color:#c93b53}
+
+/* ===== 配置页底部关于（用户 m14411）===== */
+.about-panel{text-align:center;padding-top:16px;padding-bottom:18px}
+.about-brand{font-size:14.5px;font-weight:800;color:var(--txt);letter-spacing:.3px}
+.about-dot{margin:0 5px;color:var(--muted)}
+.about-ver{margin:5px 0 10px;font-size:11.5px;color:var(--muted);font-weight:600}
+.about-line{margin:3px 0;font-size:12px;color:var(--muted);line-height:1.7}
+.about-line b{color:var(--txt);font-weight:700}
+.about-line a{color:var(--brand);text-decoration:none;font-weight:700}
+.about-line a:active{opacity:.7}
+html[data-theme="light"] .growth-acct-btn,html[data-theme="light"] .growth-acct-add,
+html[data-theme="light"] .am-exit{background:#fff}
+html[data-theme="mint"] .growth-acct-btn,html[data-theme="mint"] .growth-acct-add,
+html[data-theme="mint"] .am-exit{background:rgba(255,255,255,.86)}
+
+/* ===== 成长中心账号选择弹层（用户 m14411）===== */
+.wb-acct-mask{position:fixed;inset:0;z-index:90;background:rgba(4,6,12,.62);
+  display:flex;align-items:flex-end;justify-content:center;opacity:0;
+  transition:opacity .26s ease;backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
+.wb-acct-mask[hidden]{display:none}
+.wb-acct-mask.show{opacity:1}
+.wb-acct-panel{width:100%;max-width:460px;max-height:72vh;overflow:auto;
+  background:var(--card2);border:1px solid var(--line);border-bottom:none;
+  border-radius:20px 20px 0 0;padding:14px 14px calc(14px + max(var(--inset-b), env(safe-area-inset-bottom)));
+  transform:translateY(18px);transition:transform .3s cubic-bezier(.22,.85,.28,1)}
+.wb-acct-mask.show .wb-acct-panel{transform:translateY(0)}
+.wb-acct-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.wb-acct-head b{font-size:14px;color:var(--txt)}
+.wb-acct-x{height:28px;padding:0 12px;border-radius:9px;border:1px solid var(--line);
+  background:var(--card);color:var(--muted);font-size:12px;font-weight:700;cursor:pointer}
+.wb-acct-list{display:flex;flex-direction:column;gap:7px}
+.wb-acct-item{display:flex;align-items:center;gap:9px;width:100%;text-align:left;
+  padding:11px 12px;border-radius:12px;border:1px solid var(--line);
+  background:var(--card);color:var(--txt);cursor:pointer;transition:border-color .2s,background .2s}
+.wb-acct-item.on{border-color:rgba(108,140,255,.55);background:rgba(108,140,255,.1)}
+.wb-acct-item:active{transform:scale(.99)}
+.wa-name{flex:1;min-width:0;font-size:13px;font-weight:700;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.wa-uid{flex:none;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wa-cur{flex:none;font-size:10.5px;font-weight:800;color:var(--brand);
+  border:1px solid rgba(108,140,255,.5);border-radius:7px;padding:1px 6px}
+html[data-theme="light"] .wb-acct-panel,html[data-theme="light"] .wb-acct-item{background:#fff}
+html[data-theme="mint"] .wb-acct-panel,html[data-theme="mint"] .wb-acct-item{background:rgba(255,255,255,.92)}
+
+/* ============================================================
+   统一登录块（用户 m17033）
+   四张签到配置卡的登录区结构完全一致：
+     上：绿色主按钮 = 登录主账号（单账号）
+     下：蓝色次按钮 = 多账号管理
+   以前 WorkBuddy 的两个按钮是 Android 侧 injectWbLogin() 用 inline style
+   注入的，其余三家只有零散的 ghost-btn，四张卡长得都不一样。
+   ============================================================ */
+.lg-block{display:flex;flex-direction:column;gap:8px;margin:0 0 12px}
+.lg-main,.lg-multi,.lg-ai{
+  width:100%;height:42px;border-radius:12px;cursor:pointer;
+  display:flex;align-items:center;justify-content:center;gap:7px;
+  font-size:13.5px;font-weight:800;letter-spacing:.2px;
+  transition:transform .14s cubic-bezier(.2,.9,.25,1),background .2s,border-color .2s;
+  -webkit-tap-highlight-color:transparent;
+}
+.lg-main:active,.lg-multi:active,.lg-ai:active{transform:scale(.975)}
+.lg-ico{display:inline-flex;align-items:center;justify-content:center;
+  width:16px;height:16px;flex:0 0 auto;border-radius:4px;overflow:hidden;
+  font-size:13px;line-height:1}
+.lg-ico img,.lg-ico svg{width:100%;height:100%;object-fit:contain;display:block}
+.lg-txt{white-space:nowrap}
+
+/* 绿色 = 登录主账号（写设置页那组扁平字段，只有一份） */
+.lg-main{
+  border:1px solid rgba(55,214,122,.55);
+  background:linear-gradient(135deg,rgba(55,214,122,.26),rgba(30,180,110,.18));
+  color:#e6fff2;
+}
+.lg-main:active{background:linear-gradient(135deg,rgba(55,214,122,.36),rgba(30,180,110,.26))}
+
+/* 蓝色 = 多账号管理（进列表，增删 / 逐账号签到） */
+.lg-multi{
+  border:1px solid rgba(108,140,255,.62);
+  background:linear-gradient(135deg,rgba(108,140,255,.28),rgba(80,110,240,.18));
+  color:#eef2ff;
+}
+.lg-multi:active{background:linear-gradient(135deg,rgba(108,140,255,.38),rgba(80,110,240,.26))}
+
+/* 紫色 = 国际版（workbuddy.ai）。与「主账号」是两套账号体系，颜色必须区分开，
+   否则用户分不清自己登的是国内号还是国际号（m19236）。 */
+.lg-ai{
+  border:1px solid rgba(176,132,255,.6);
+  background:linear-gradient(135deg,rgba(176,132,255,.26),rgba(140,96,240,.16));
+  color:#f3ecff;
+}
+.lg-ai:active{background:linear-gradient(135deg,rgba(176,132,255,.36),rgba(140,96,240,.24))}
+
+/* 浅色主题：白底上要给足对比度，文字改深色 */
+html[data-theme="light"] .lg-main{
+  border-color:rgba(15,157,110,.5);
+  background:linear-gradient(135deg,rgba(15,157,110,.16),rgba(15,157,110,.08));
+  color:#0b6b4c;
+}
+html[data-theme="light"] .lg-main:active{
+  background:linear-gradient(135deg,rgba(15,157,110,.26),rgba(15,157,110,.14));
+}
+html[data-theme="light"] .lg-multi{
+  border-color:rgba(58,92,210,.45);
+  background:linear-gradient(135deg,rgba(58,92,210,.14),rgba(58,92,210,.07));
+  color:#22417f;
+}
+html[data-theme="light"] .lg-multi:active{
+  background:linear-gradient(135deg,rgba(58,92,210,.24),rgba(58,92,210,.12));
+}
+html[data-theme="light"] .lg-ai{
+  border-color:rgba(112,64,210,.45);
+  background:linear-gradient(135deg,rgba(112,64,210,.14),rgba(112,64,210,.07));
+  color:#43217f;
+}
+html[data-theme="light"] .lg-ai:active{
+  background:linear-gradient(135deg,rgba(112,64,210,.24),rgba(112,64,210,.12));
+}
+
+/* 云朵主题：淡绿/淡蓝底，文字取深色保证可读 */
+html[data-theme="mint"] .lg-main{
+  border-color:rgba(10,150,110,.42);
+  background:linear-gradient(135deg,rgba(10,150,110,.15),rgba(10,150,110,.07));
+  color:#075c43;
+}
+html[data-theme="mint"] .lg-main:active{
+  background:linear-gradient(135deg,rgba(10,150,110,.25),rgba(10,150,110,.13));
+}
+html[data-theme="mint"] .lg-multi{
+  border-color:rgba(48,86,190,.4);
+  background:linear-gradient(135deg,rgba(48,86,190,.13),rgba(48,86,190,.06));
+  color:#1d3a72;
+}
+html[data-theme="mint"] .lg-multi:active{
+  background:linear-gradient(135deg,rgba(48,86,190,.23),rgba(48,86,190,.11));
+}
+html[data-theme="mint"] .lg-ai{
+  border-color:rgba(100,58,190,.4);
+  background:linear-gradient(135deg,rgba(100,58,190,.13),rgba(100,58,190,.06));
+  color:#3a1c6e;
+}
+html[data-theme="mint"] .lg-ai:active{
+  background:linear-gradient(135deg,rgba(100,58,190,.23),rgba(100,58,190,.11));
+}
+
+html.noanim .lg-main,html.noanim .lg-multi,html.noanim .lg-ai{transition:none}
+
+/* ============================================================
+   自绘下拉（用户 m20782）
+   WebView 里点 <select> 弹的是系统原生单选列表（灰底直角），CSS 改不到。
+   这里把 <select> 视觉上藏掉（保留 DOM 与 .value/.options 语义），
+   用 .sel-btn 自绘胶囊代替，点击后弹底部选择器（复用 .wb-acct-mask）。
+   ============================================================ */
+.sel{position:relative;width:100%}
+/* 藏掉原生控件但仍可被 JS 读写：不能用 display:none —— 某些 WebView 上
+   display:none 的 select 在程序化设置 .value 后不会更新 selectedIndex。 */
+.sel>select{position:absolute;left:0;top:0;width:100%;height:100%;
+  opacity:0;pointer-events:none;appearance:none;-webkit-appearance:none}
+.sel-btn{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;
+  padding:11px 13px;border-radius:12px;border:1px solid var(--line);background:var(--card2);
+  color:var(--txt);font-size:14px;font-weight:600;text-align:left;cursor:pointer;
+  transition:border-color .18s,transform .12s}
+.sel-btn:active{transform:scale(.99)}
+.sel-txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sel-caret{flex:none;font-style:normal;font-size:11px;color:var(--muted);line-height:1}
+.prov-body .sel-btn{font-size:13px;font-weight:600}
+html[data-theme="light"] .sel-btn{background:#fff}
+html[data-theme="mint"] .sel-btn{background:rgba(255,255,255,.92)}
+
+/* ============================================================
+   自绘二次确认（替代 window.confirm）
+   ============================================================
+   原生 confirm 在 Android WebView 里是系统 AlertDialog：深灰底、直角、
+   系统配色，与三套主题都不搭（用户 m20150 / m20782 抱怨过两次），
+   而且会阻塞 JS 线程让动画全停。这里复用底部弹层视觉。 */
+.ask-body{font-size:13px;line-height:1.62;color:var(--muted);white-space:pre-wrap;
+  padding:2px 2px 14px}
+.ask-actions{display:flex;gap:10px;padding-bottom:4px}
+.ask-actions .ghost-btn,.ask-actions .save-btn{flex:1;height:44px;font-size:14px}
+/* 危险动作的确认按钮：实心红只在「弹层里」用 —— 它和「取消」并列，
+   视觉权重高才不会被忽略；配置卡上那个入口用描边红（见 .ghost-btn.danger）。 */
+.save-btn.danger-solid{background:linear-gradient(135deg,#ff7a8f,#e8495f);color:#fff}
+html[data-theme="light"] .save-btn.danger-solid{background:linear-gradient(135deg,#e8495f,#c9304a)}
+
