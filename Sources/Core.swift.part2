@@ -430,7 +430,7 @@ enum SecretBox {
         guard let key = key() else { markFail(); return nil }
         do {
             let sealed = try AES.GCM.seal(Data(plain.utf8), using: key)
-            var raw = Data(sealed.nonce.rawValue)
+            var raw = Data(sealed.nonce)
             raw.append(sealed.ciphertext)
             raw.append(sealed.tag)
             lock.lock(); _failures = 0; lock.unlock()
