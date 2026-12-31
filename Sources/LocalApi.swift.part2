@@ -1411,7 +1411,7 @@
     /// 与 parallel 相同,但额外返回「哪几个位置是超时导致的 nil」。
     /// [timeoutSec] 允许按任务下标给不同上限(Trae 多账号的 claim 排队要放宽)。
     private static func parallelDetail(_ tasks: [() async -> Any?],
-                                       timeoutSec: (Int) -> Int = { _ in LocalApi.TASK_TIMEOUT_SEC }
+                                       timeoutSec: @escaping (Int) -> Int = { _ in LocalApi.TASK_TIMEOUT_SEC }
     ) async -> ([Any?], Set<Int>) {
         if tasks.isEmpty { return ([], []) }
         var out = [Any?](repeating: nil, count: tasks.count)
