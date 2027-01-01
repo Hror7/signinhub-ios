@@ -566,7 +566,7 @@
     applyTheme(id);
   }
   function currentThemeId() {
-    const v = localStorage.getItem(THEME_KEY);
+    let v = null; try { v = localStorage.getItem(THEME_KEY); } catch (_) {}
     return (v && THEMES.some((t) => t.id === v)) ? v : THEME_DEFAULT;
   }
   /**
