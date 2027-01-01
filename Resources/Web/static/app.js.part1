@@ -62,24 +62,24 @@
   };
   /* 真实 LOGO（从本机 App 资源提取，见 backend/web/static/logos/） */
   const LOGOS = {
-    workbuddy: "/static/logos/workbuddy-128.png",
-    traesolo: "/static/logos/traesolo-128.png",
-    qoder: "/static/logos/qoder-128.png",
-    minimax: "/static/logos/minimax-128.png",
-    huawei: "/static/logos/huawei-128.png",
-    doubao: "/static/logos/doubao-128.png",
-    zhipu: "/static/logos/zhipu-128.png",
-    qianfan: "/static/logos/qianfan-128.png",
+    workbuddy: "static/logos/workbuddy-128.png",
+    traesolo: "static/logos/traesolo-128.png",
+    qoder: "static/logos/qoder-128.png",
+    minimax: "static/logos/minimax-128.png",
+    huawei: "static/logos/huawei-128.png",
+    doubao: "static/logos/doubao-128.png",
+    zhipu: "static/logos/zhipu-128.png",
+    qianfan: "static/logos/qianfan-128.png",
   };
   const LOGO_2X = {
-    workbuddy: "/static/logos/workbuddy-256.png",
-    traesolo: "/static/logos/traesolo-256.png",
-    qoder: "/static/logos/qoder-256.png",
-    minimax: "/static/logos/minimax-256.png",
-    huawei: "/static/logos/huawei-256.png",
-    doubao: "/static/logos/doubao-256.png",
-    zhipu: "/static/logos/zhipu-256.png",
-    qianfan: "/static/logos/qianfan-256.png",
+    workbuddy: "static/logos/workbuddy-256.png",
+    traesolo: "static/logos/traesolo-256.png",
+    qoder: "static/logos/qoder-256.png",
+    minimax: "static/logos/minimax-256.png",
+    huawei: "static/logos/huawei-256.png",
+    doubao: "static/logos/doubao-256.png",
+    zhipu: "static/logos/zhipu-256.png",
+    qianfan: "static/logos/qianfan-256.png",
   };
   const EMOJI = {
     workbuddy: "🧩", traesolo: "🚀", qoder: "🅠", minimax: "◈", huawei: "☁", doubao: "🫘",
@@ -95,9 +95,9 @@
   const STATUS_CN = { success: "已签到", already: "已签到", fail: "失败", idle: "待签" };
 
   /* ---------------- 可配置 API 基址 ---------------- */
-  let BASE = (localStorage.getItem("signhub_base") || "").trim();
+  let BASE = ""; try { BASE = (localStorage.getItem("signhub_base") || "").trim(); } catch (_) {}
   function baseUrl() {
-    if (!BASE) return location.origin;
+    if (!BASE) return location.protocol === "file:" ? "" : location.origin;
     return BASE.replace(/\/+$/, "");
   }
   /* M1（BUGS-v2.61）：口令不再写 localStorage。
