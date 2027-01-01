@@ -2,7 +2,6 @@ import SwiftUI
 import WebKit
 
 // MARK: - Login/LoginWeb.swift
-
 // MARK: - 登录页(对齐 LoginWebActivity.kt 的 Cookie 采集职能)
 //
 // Kotlin 版是全自动 OAuth/轮询;iOS v1 采用「App 内网页登录 + 到点采集」:
@@ -65,10 +64,14 @@ enum LoginConfigs {
                 cookieDomains: ["qoder.com"],
                 markerCookies: [])
         default: // workbuddy
+            // 裸打开 codebuddy.cn/login 会进企业版(暂无企业账号);个人版必须走
+            // 官方 OAuth:POST /v2/plugin/auth/state?platform=workbuddy 拿
+            // authUrl(codebuddy.cn/login?platform=workbuddy&state=…)再打开,
+            // 登录后轮询 auth/token 换 accessToken。startURL 仅作兜底。
             return LoginProviderConfig(
                 key: "workbuddy", title: "登录 WorkBuddy",
-                startURL: "https://www.codebuddy.cn/login",
-                cookieDomains: ["codebuddy.cn", "workbuddy.ai", "tencent.com"],
+                startURL: "https://www.workbuddy.cn/login",
+                cookieDomains: ["codebuddy.cn", "workbuddy.cn", "workbuddy.ai", "tencent.com"],
                 markerCookies: [])
         }
     }
@@ -87,7 +90,7 @@ struct LoginWebView: View {
         self.provider = provider
         self.addToMulti = addToMulti
         self.onDone = onDone
-        _model = StateObject(wrappedValue: LoginWebModel(config: LoginConfigs.of(provider)))
+        _model = StateObject(wrappedValue: LoginWebModel(config: LoginConfigs.of(provider), addToMulti: addToMulti))
     }
 
     var body: some View {
@@ -123,18 +126,98 @@ struct LoginWebView: View {
 @MainActor
 final class LoginWebModel: NSObject, ObservableObject, WKNavigationDelegate {
     let config: LoginProviderConfig
+    let addToMulti: Bool
     weak var webView: WKWebView?
     @Published var detected = false
     private var pollTask: Task<Void, Never>?
+    private var wbState = ""
+    private var wbSaved = false
 
-    init(config: LoginProviderConfig) {
+    init(config: LoginProviderConfig, addToMulti: Bool = false) {
         self.config = config
+        self.addToMulti = addToMulti
     }
 
     func attach(_ web: WKWebView) {
         webView = web
         web.navigationDelegate = self
-        startPolling()
+        if config.key == "workbuddy" {
+            startWorkBuddyOAuth(web)
+        } else {
+            startPolling()
+        }
+    }
+
+    /// WorkBuddy 官方 OAuth plugin 流(与安卓版一致):
+    /// auth/state 拿 authUrl 打开个人版登录页,轮询 auth/token,
+    /// 拿到 accessToken 后拉 profile 并写回存储,detected 触发自动收尾。
+    private func startWorkBuddyOAuth(_ web: WKWebView) {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            guard let self else { return }
+            if let start = await WbApi.oauthStart("cn") {
+                self.wbState = start.state
+                if let u = URL(string: start.authUrl) {
+                    web.load(URLRequest(url: u))
+                }
+            } else if let u = URL(string: self.config.startURL) {
+                web.load(URLRequest(url: u))
+            }
+            for _ in 0..<150 {
+                if Task.isCancelled || self.wbSaved { return }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if await self.pollWorkBuddyOnce() { return }
+            }
+        }
+    }
+
+    /// 轮询一次 token;成功保存并返回 true。
+    @discardableResult
+    private func pollWorkBuddyOnce() async -> Bool {
+        if wbSaved { return true }
+        guard !wbState.isEmpty,
+              let bundle = await WbApi.oauthPoll("cn", wbState) else { return false }
+        let profile = await WbApi.fetchProfile("cn", wbState, bundle.accessToken, bundle.domain)
+        saveWorkBuddy(bundle: bundle, profile: profile)
+        wbSaved = true
+        detected = true
+        return true
+    }
+
+    private func saveWorkBuddy(bundle: WbApi.WbTokenBundle, profile: JSONDict?) {
+        func pick(_ keys: [String]) -> String {
+            for k in keys {
+                let v = JSONKit.str(profile?[k], "")
+                if !v.isEmpty { return v }
+            }
+            return ""
+        }
+        let uid = pick(["uid", "userId", "user_id", "id"])
+        let enterpriseId = pick(["enterpriseId", "enterprise_id", "tenantId", "tenant_id"])
+        let domain = bundle.domain.isEmpty ? pick(["domain"]) : bundle.domain
+        if addToMulti {
+            var acc = WbAccount(id: AccountIds.stable(uid, bundle.accessToken))
+            acc.uid = uid
+            acc.nickname = pick(["nickname", "name", "nickName"])
+            acc.email = pick(["email"])
+            acc.phone = pick(["phone", "mobile"])
+            acc.enterpriseId = enterpriseId
+            acc.accessToken = bundle.accessToken
+            acc.refreshToken = bundle.refreshToken
+            acc.domain = domain
+            acc.variant = "cn"
+            acc.expiresAt = bundle.expiresAt
+            WbAccountStore.upsert(acc)
+        } else {
+            var s = SettingsStore.load()
+            s.wbToken = bundle.accessToken
+            if !bundle.refreshToken.isEmpty { s.wbRefreshToken = bundle.refreshToken }
+            if !uid.isEmpty { s.wbUid = uid }
+            s.wbEnterpriseId = enterpriseId
+            s.wbDomain = domain
+            s.wbGlobal = false
+            SettingsStore.save(s)
+        }
     }
 
     private func startPolling() {
@@ -241,8 +324,8 @@ final class LoginWebModel: NSObject, ObservableObject, WKNavigationDelegate {
                 }
             }
         default: // workbuddy
-            // OAuth token 轮询未移植;提示手动粘贴 accessToken
-            break
+            // OAuth 轮询保存;用户手动点「完成登录」时再补轮询一次
+            if !wbSaved { await pollWorkBuddyOnce() }
         }
     }
 
@@ -257,7 +340,8 @@ struct LoginWebRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let web = WKWebView(frame: .zero)
         model.attach(web)
-        if let u = URL(string: model.config.startURL) {
+        // WorkBuddy 由 OAuth 流拿到 authUrl 后再加载,避免先跳企业版登录页
+        if model.config.key != "workbuddy", let u = URL(string: model.config.startURL) {
             web.load(URLRequest(url: u))
         }
         return web
