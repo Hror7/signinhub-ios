@@ -263,6 +263,22 @@ final class WebShellModel: ObservableObject {
     (function(){
       if (window.__signhubShim) { return; }
       window.__signhubShim = true;
+      // file:// 下 localStorage/sessionStorage 可能抛 SecurityError(不透明源),
+      // 给一个内存兜底,避免 app.js 初始化中断。
+      ['localStorage','sessionStorage'].forEach(function(k){
+        try { window[k].getItem('__t'); } catch(e) {
+          var m = {};
+          var shim = {
+            getItem: function(key){ return Object.prototype.hasOwnProperty.call(m,key) ? m[key] : null; },
+            setItem: function(key,val){ m[key] = String(val); },
+            removeItem: function(key){ delete m[key]; },
+            clear: function(){ m = {}; },
+            key: function(i){ return Object.keys(m)[i] || null; }
+          };
+          Object.defineProperty(shim, 'length', { get: function(){ return Object.keys(m).length; } });
+          try { Object.defineProperty(window, k, { value: shim, configurable: true }); } catch(e2) {}
+        }
+      });
       window.__signhubPending = {};
       window.__signhubSeq = 0;
       window.__signhubResolve = function(id, text){
